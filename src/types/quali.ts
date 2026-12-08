@@ -5,6 +5,8 @@ export type NavView =
   | 'matriz'
   | 'perfis'
   | 'areas'
+  | 'clientes'
+  | 'frameworks'
   | 'aprovacoes'
   | 'log';
 
@@ -47,19 +49,45 @@ export interface Consultoria {
   plano?: string;
 }
 
+export interface Cliente {
+  id: string;
+  consultoria_id: string;
+  nome: string;
+  cnpj: string;
+  cidade: string;
+  uf: string;
+  responsavel_nome: string;
+  responsavel_email: string;
+  responsavel_telefone: string;
+}
+
 export interface Unidade {
   id: string;
   consultoria_id: string;
+  cliente_id: string;
+  /** Derivado do cadastro de cliente (não gravado na unidade). */
   cliente_nome: string;
   nome: string;
+  cnpj: string;
+  cidade: string;
+  uf: string;
+  /** Derivado: "Cidade / UF". */
   cidade_uf: string;
   tipo_unidade: string;
+  responsavel_nome: string;
+  responsavel_email: string;
 }
 
 export interface Framework {
   id: string;
+  /** null = framework global compartilhado (somente leitura). */
+  consultoria_id: string | null;
   nome: string;
   versao: string;
+  tipo: 'ona' | 'custom';
+  categoria: string;
+  /** Quando true, o projeto exibe os 26 perfis ONA e a matriz de obrigatoriedade. */
+  usa_perfis_ona: boolean;
   total_requisitos: number;
   parametros: FrameworkParametros;
 }
@@ -73,7 +101,7 @@ export interface Projeto {
   nivel_alvo: OnaNivel;
   data_visita_iac: string;
   perfis_selecionados: string[];
-  parametros?: FrameworkParametros;
+  parametros?: FrameworkParametros | null;
   status: 'ativo' | 'concluido' | 'pausado';
   created_at: string;
 }
@@ -96,14 +124,27 @@ export interface Area {
   escopo_padrao: EscopoRequisito;
 }
 
+export type PapelUsuario = 'consultor' | 'gestor_area' | 'auditor' | 'executor';
+
+export const PAPEL_LABEL: Record<PapelUsuario, string> = {
+  consultor: 'Consultor',
+  gestor_area: 'Gestor de Área',
+  auditor: 'Auditor',
+  executor: 'Executor',
+};
+
 export interface Membro {
   id: string;
-  projeto_id: string;
-  area_id: string;
+  consultoria_id: string;
+  projeto_id: string | null;
+  area_id: string | null;
   nome: string;
   cargo: string;
   email: string;
-  papel: 'consultor' | 'gestor' | 'executor';
+  papel: PapelUsuario;
+  ativo: boolean;
+  /** true quando a pessoa já fez login (vínculo com auth.users). */
+  tem_login: boolean;
 }
 
 export interface PlanoAcao5W2H {
@@ -154,6 +195,8 @@ export interface Evidencia {
   arquivo_nome: string;
   arquivo_tipo: string;
   arquivo_url: string;
+  /** Caminho no bucket privado "evidencias" (modo Supabase). */
+  arquivo_path?: string;
   contem_dado_pessoal: boolean;
   lgpd_confirmado: boolean;
   etapa: EtapaEvidencia;
@@ -177,6 +220,12 @@ export interface MagicLink {
   ativo: boolean;
   acessos: number;
   created_at: string;
+}
+
+export interface ResumoFramework {
+  total: number;
+  core: number;
+  porNivel: Record<number, number>;
 }
 
 export interface AuditLogEntry {
@@ -206,6 +255,32 @@ export interface AuthSession {
   userId: string;
   email: string;
   nome: string;
-  papel: 'consultor' | 'gestor' | 'executor';
+  papel: PapelUsuario;
+  consultoria_id: string | null;
+  membro_id: string | null;
+  /** Gestor de área: setor ao qual o acesso fica restrito. */
+  area_id: string | null;
+  projeto_id: string | null;
   mode: 'supabase' | 'demo';
+}
+
+export interface FrameworkRequisito {
+  id: string;
+  framework_id: string;
+  codigo: string;
+  secao_codigo: string;
+  secao_nome: string;
+  subsecao_codigo: string;
+  subsecao_nome: string;
+  grupo_nome: string;
+  nivel: OnaNivel;
+  is_core: boolean;
+  titulo_humano: string;
+  descricao_normativa: string;
+  orientacao_evidencia: string;
+  escopo: EscopoRequisito;
+  /** Vazio = aplica a todos os perfis. */
+  perfis_aplicaveis: string[];
+  perfis_obrigatorios: string[];
+  ordem: number;
 }
