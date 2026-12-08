@@ -6,22 +6,27 @@ export type NavView =
   | 'perfis'
   | 'areas'
   | 'aprovacoes'
-  | 'log';
+  | 'log'
+  | 'clientes'
+  | 'frameworks';
 
 export type OnaNivel = 1 | 2 | 3;
 
 export type SituacaoRequisito =
-  | 'pendente'
+  | 'nao_avaliado'
   | 'atende'
   | 'parcial'
-  | 'nao_atende'
-  | 'nao_aplicavel';
+  | 'nao_atende';
 
-export type EscopoRequisito = 'rede' | 'unidade';
+export type StatusPendencia =
+  | 'aberta'
+  | 'em_andamento'
+  | 'concluida'
+  | 'cancelada';
 
-export type EtapaEvidencia =
-  | 'aguardando_gestor'
-  | 'aguardando_consultor'
+export type StatusEvidencia =
+  | 'pendente'
+  | 'em_revisao'
   | 'aprovada'
   | 'devolvida';
 
@@ -32,36 +37,61 @@ export type MotivoDevolucao =
   | 'Evidência incompleta';
 
 export interface FrameworkParametros {
-  corte_n1_total: number;
-  corte_n1_core: number;
-  corte_n2_total: number;
-  corte_n2_core: number;
-  corte_n3_total: number;
-  corte_n3_core: number;
+  corte_n1_total?: number;
+  corte_n1_core?: number;
+  corte_n2_total?: number;
+  corte_n2_core?: number;
+  corte_n3_total?: number;
+  corte_n3_core?: number;
+  [key: string]: unknown;
 }
 
 export interface Consultoria {
   id: string;
   nome: string;
-  slug: string;
-  plano?: string;
+  criado_em: string;
+}
+
+export interface Cliente {
+  id: string;
+  consultoria_id: string;
+  nome: string;
+  criado_em: string;
 }
 
 export interface Unidade {
   id: string;
   consultoria_id: string;
-  cliente_nome: string;
+  cliente_id: string;
   nome: string;
   cidade_uf: string;
-  tipo_unidade: string;
+  criado_em: string;
 }
 
 export interface Framework {
   id: string;
+  consultoria_id: string;
   nome: string;
   versao: string;
-  total_requisitos: number;
   parametros: FrameworkParametros;
+  ativo: boolean;
+  criado_em: string;
+}
+
+export interface FrameworkRequisito {
+  id: string;
+  consultoria_id: string;
+  framework_id: string;
+  codigo: string;
+  secao: string;
+  titulo_humano: string;
+  orientacao_evidencia: string | null;
+  tipo_evidencia: string | null;
+  nivel: number;
+  core: boolean;
+  por_setor: boolean;
+  setores_sugeridos: string[] | null;
+  ordem: number;
 }
 
 export interface Projeto {
@@ -69,143 +99,183 @@ export interface Projeto {
   consultoria_id: string;
   unidade_id: string;
   framework_id: string;
-  nome: string;
+  titulo: string;
   nivel_alvo: OnaNivel;
-  data_visita_iac: string;
-  perfis_selecionados: string[];
-  parametros?: FrameworkParametros;
-  status: 'ativo' | 'concluido' | 'pausado';
-  created_at: string;
+  data_alvo: string | null;
+  status: string;
+  criado_em: string;
 }
 
-export interface PerfilONA {
+export interface Requisito {
   id: string;
-  codigo: string;
-  nome: string;
-  categoria: string;
-  descricao: string;
-}
-
-export interface Area {
-  id: string;
+  consultoria_id: string;
   projeto_id: string;
+  unidade_id: string;
+  setor_id: string | null;
+  fase_id: string | null;
+  origem_id: string | null;
+  codigo: string;
+  secao: string;
+  titulo_humano: string;
+  orientacao_evidencia: string | null;
+  tipo_evidencia: string | null;
+  nivel: number;
+  core: boolean;
+  aplicavel: boolean;
+  justificativa_na: string | null;
+  situacao: SituacaoRequisito;
+  observacao: string | null;
+  atualizado_em: string;
+}
+
+export interface Perfil {
+  id: string;
+  consultoria_id: string;
   nome: string;
-  gestor_nome: string | null;
-  gestor_email: string | null;
-  customizada?: boolean;
-  escopo_padrao: EscopoRequisito;
+  codigo: string;
+  descricao: string | null;
+  ordem: number;
+  ativo: boolean;
+}
+
+export interface UnidadePerfil {
+  id: string;
+  consultoria_id: string;
+  unidade_id: string;
+  perfil_id: string;
+  ativo: boolean;
+  criado_em: string;
+}
+
+export interface Setor {
+  id: string;
+  consultoria_id: string;
+  unidade_id: string;
+  nome: string;
+  slug: string;
+  responsavel_nome: string | null;
+  responsavel_contato: string | null;
 }
 
 export interface Membro {
   id: string;
-  projeto_id: string;
-  area_id: string;
+  consultoria_id: string;
+  user_id: string | null;
   nome: string;
-  cargo: string;
-  email: string;
-  papel: 'consultor' | 'gestor' | 'executor';
+  papel: string;
+  unidade_id: string | null;
+  setor_id: string | null;
+  ativo: boolean;
+  criado_em: string;
 }
 
-export interface PlanoAcao5W2H {
-  what: string;
-  why: string;
-  where: string;
-  when: string;
-  who: string;
-  how: string;
-  how_much: string;
-  status: 'aberto' | 'em_andamento' | 'concluido';
-}
-
-export interface ProjetoRequisito {
+export interface Pendencia {
   id: string;
+  consultoria_id: string;
   projeto_id: string;
-  requisito_id: string;
-  codigo: string;
-  secao_codigo: string;
-  secao_nome: string;
-  subsecao_codigo: string;
-  subsecao_nome: string;
-  grupo_nome: string;
-  nivel: OnaNivel;
-  is_core: boolean;
-  titulo_humano: string;
-  descricao_normativa: string;
-  orientacao_evidencia: string;
-  escopo: EscopoRequisito;
-  situacao: SituacaoRequisito;
-  area_id: string | null;
-  responsavel_id: string | null;
+  unidade_id: string;
+  setor_id: string | null;
+  requisito_id: string | null;
+  titulo: string;
+  responsavel_nome: string | null;
+  responsavel_contato: string | null;
   prazo: string | null;
-  atrasado?: boolean;
-  justificativa_na?: string;
-  perfis_aplicaveis: string[];
-  plano_5w2h?: PlanoAcao5W2H | null;
-  updated_at: string;
+  status: StatusPendencia | string;
+  origem: string | null;
+  criado_em: string;
+  concluida_em: string | null;
 }
 
 export interface Evidencia {
   id: string;
+  consultoria_id: string;
   projeto_id: string;
-  projeto_requisito_id: string;
-  area_id: string | null;
-  titulo: string;
-  observacao: string;
-  arquivo_nome: string;
-  arquivo_tipo: string;
-  arquivo_url: string;
-  contem_dado_pessoal: boolean;
-  lgpd_confirmado: boolean;
-  etapa: EtapaEvidencia;
-  enviado_por: string;
-  enviado_canal: 'Web' | 'Link Mágico';
+  unidade_id: string;
+  setor_id: string | null;
+  requisito_id: string;
+  pendencia_id: string | null;
+  storage_path: string;
+  mime: string | null;
+  sha256: string | null;
+  enviado_por: string | null;
   enviado_em: string;
-  conferido_por?: string;
-  aprovado_por?: string;
-  motivo_devolucao?: MotivoDevolucao;
-  comentario_revisao?: string;
+  contem_dado_pessoal: boolean;
+  status: StatusEvidencia | string;
+  motivo_devolucao: string | null;
+  revisado_por: string | null;
+  revisado_em: string | null;
 }
 
-export interface MagicLink {
+export interface LinkAcesso {
   id: string;
+  consultoria_id: string;
   projeto_id: string;
-  area_id: string;
-  membro_id?: string | null;
-  titulo: string;
-  token: string;
+  setor_id: string | null;
+  token_hash: string;
+  destinatario: string | null;
   expira_em: string;
-  ativo: boolean;
-  acessos: number;
-  created_at: string;
+  revogado: boolean;
+  ultimo_uso: string | null;
+  criado_em: string;
 }
 
 export interface AuditLogEntry {
   id: string;
-  projeto_id: string;
-  usuario_nome: string;
-  usuario_papel: string;
-  area_nome: string;
+  consultoria_id: string;
+  projeto_id: string | null;
+  ator: string;
   acao: string;
   entidade: string;
-  entidade_codigo?: string;
-  canal: 'Web' | 'Link Mágico';
-  detalhes: string;
-  antes?: string;
-  depois?: string;
-  created_at: string;
+  entidade_id: string | null;
+  antes: unknown;
+  depois: unknown;
+  criado_em: string;
 }
 
-export interface SubsecaoNAOverride {
-  subsecao_codigo: string;
-  justificativa: string;
-  aplicado_por: string;
-  aplicado_em: string;
+// Supabase Analytics Views
+export interface VwProntidao {
+  projeto_id: string;
+  [key: string]: unknown;
 }
 
-export interface AuthSession {
+export interface VwProntidaoNivel {
+  projeto_id: string;
+  nivel: number;
+  total_ativos?: number;
+  total?: number;
+  atende?: number;
+  core_ativos?: number;
+  core_total?: number;
+  core_atende?: number;
+  pct_total?: number;
+  pct_core?: number;
+  [key: string]: unknown;
+}
+
+export interface VwProntidaoSecao {
+  projeto_id: string;
+  secao: string;
+  total_ativos?: number;
+  total?: number;
+  atende?: number;
+  parcial?: number;
+  nao_atende?: number;
+  nao_avaliado?: number;
+  core_pendentes?: number;
+  pct_conforme?: number;
+  [key: string]: unknown;
+}
+
+export interface VwRequisitoPronto {
+  requisito_id?: string;
+  id?: string;
+  projeto_id: string;
+  pronto?: boolean;
+  [key: string]: unknown;
+}
+
+export interface AuthContext {
   userId: string;
   email: string;
-  nome: string;
-  papel: 'consultor' | 'gestor' | 'executor';
-  mode: 'supabase' | 'demo';
+  membro: Membro;
 }

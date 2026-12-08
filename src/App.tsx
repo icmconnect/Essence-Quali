@@ -4,14 +4,17 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { FolderPlus } from 'lucide-react';
 import { AppShell } from './components/AppShell';
 import { AreasDelegacaoView } from './components/AreasDelegacaoView';
 import {
   CentralAprovacaoView,
   LogImutavelView,
 } from './components/CentralAprovacaoLog';
+import { ClientesUnidadesView } from './components/ClientesUnidadesView';
 import { CommandPalette } from './components/CommandPalette';
 import { DashboardONA } from './components/DashboardONA';
+import { FrameworksView } from './components/FrameworksView';
 import { LoginScreen } from './components/LoginScreen';
 import { MatrizDiagnostico } from './components/MatrizDiagnostico';
 import { ModoAvaliadorIAC } from './components/ModoAvaliadorIAC';
@@ -20,38 +23,64 @@ import { NovoProjetoModal } from './components/NovoProjetoModal';
 import { PerfisUnidadeView } from './components/PerfisUnidadeView';
 import { OfflineBanner } from './components/PWAInstallButton';
 import { RequisitoDrawer } from './components/RequisitoDrawer';
-import { isSupabaseConfigured, supabase } from './lib/supabase';
+import { useToast } from './components/ui/ToastProvider';
 import {
-  type CreateProjetoInput,
-  type WorkspaceState,
-  createProjetoDireto,
-  loadWorkspaceData,
-  persistAuditRemote,
-  persistEvidenciaRemote,
-  persistRequisitoRemote,
-  saveLocalWorkspace,
+  type ConsultoriaCatalog,
+  type CsvFrameworkRow,
+  type ProjetoWorkspaceData,
+  createCliente,
+  createLinkAcessoReal,
+  createMembroReal,
+  createPendenciaReal,
+  createProjetoWithClone,
+  createSetorReal,
+  createUnidade,
+  fetchConsultoriaCatalog,
+  fetchFrameworkRequisitos,
+  fetchProjetoData,
+  formatSupabaseError,
+  importFrameworkFromCsvReal,
+  marcarSecaoNaoAplicavelReal,
+  resolveMagicLinkReal,
+  restoreAuthSession,
+  revisarEvidenciaReal,
+  revogarLinkAcessoReal,
+  saveUnidadePerfis,
   signOutSupabase,
+  updateFrameworkParametrosReal,
+  updatePendenciaStatusReal,
+  updateRequisitoReal,
+  updateSetorResponsavelReal,
+  uploadEvidenciaReal,
 } from './services/qualiService';
 import type {
-  Area,
-  AuditLogEntry,
-  AuthSession,
-  EscopoRequisito,
-  Evidencia,
+  AuthContext,
   FrameworkParametros,
   LensMode,
-  MagicLink,
-  Membro,
+  LinkAcesso,
   MotivoDevolucao,
   NavView,
-  ProjetoRequisito,
+  OnaNivel,
   SituacaoRequisito,
+  StatusEvidencia,
+  StatusPendencia,
+  Unidade,
 } from './types/quali';
 
+interface MagicSessionState {
+  link: LinkAcesso;
+  unidade: Unidade;
+}
+
 export default function App() {
-  const [session, setSession] = useState<AuthSession | null>(null);
-  const [workspace, setWorkspace] = useState<WorkspaceState | null>(null);
-  const [loadingWorkspace, setLoadingWorkspace] = useState(true);
+  const { showToast } = useToast();
+
+  const [authContext, setAuthContext] = useState<AuthContext | null>(null);
+  const [catalog, setCatalog] = useState<ConsultoriaCatalog | null>(null);
+  const [projData, setProjData] = useState<ProjetoWorkspaceData | null>(null);
+  const [magicSession, setMagicSession] = useState<MagicSessionState | null>(null);
+  const [booting, setBooting] = useState(true);
+  const [loadingProjeto, setLoadingProjeto] = useState(false);
 
   const [lensMode, setLensMode] = useState<LensMode>('consultor');
   const [activeView, setActiveView] = useState<NavView>('dashboard');
@@ -61,796 +90,803 @@ export default function App() {
 
   const [drawerReqId, setDrawerReqId] = useState<string | null>(null);
   const [newProjetoOpen, setNewProjetoOpen] = useState(false);
+  const [newProjetoUnidadeId, setNewProjetoUnidadeId] = useState<string | undefined>(
+    undefined
+  );
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
-  const [activeMagicToken, setActiveMagicToken] = useState<string | null>(null);
 
   // Global Ctrl+K / Cmd+K shortcut for Spotlight Command Palette
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        if (session) {
+        if (authContext) {
           setCommandPaletteOpen((prev) => !prev);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [session]);
+  }, [authContext]);
 
-  // Check URL ?magic=token and Supabase session on boot
+  const loadProjetoWorkspace = useCallback(
+    async (projetoId: string) => {
+      if (!projetoId) {
+        setProjData(null);
+        return;
+      }
+      setLoadingProjeto(true);
+      try {
+        const data = await fetchProjetoData(projetoId);
+        setProjData(data);
+      } catch (err) {
+        showToast(
+          'error',
+          'Erro ao carregar dados do projeto no Supabase',
+          formatSupabaseError(err)
+        );
+      } finally {
+        setLoadingProjeto(false);
+      }
+    },
+    [showToast]
+  );
+
+  const loadConsultoriaAndInitialProjeto = useCallback(
+    async (ctx: AuthContext, preferredProjetoId?: string) => {
+      const cat = await fetchConsultoriaCatalog(ctx.membro.consultoria_id);
+      setCatalog(cat);
+      const targetProjId = preferredProjetoId || cat.projetos[0]?.id || '';
+      setActiveProjetoId(targetProjId);
+      if (targetProjId) {
+        await loadProjetoWorkspace(targetProjId);
+      } else {
+        setProjData(null);
+      }
+    },
+    [loadProjetoWorkspace]
+  );
+
+  const handleEnterMagicToken = useCallback(
+    async (rawToken: string) => {
+      const res = await resolveMagicLinkReal(rawToken);
+      setMagicSession({ link: res.link, unidade: res.unidade });
+      setCatalog({
+        consultoria: {
+          id: res.projeto.consultoria_id,
+          nome: 'Essence Saúde Corporativa',
+          criado_em: '',
+        },
+        clientes: [],
+        unidades: [res.unidade],
+        projetos: [res.projeto],
+        frameworks: [],
+        perfis: [],
+        unidadePerfis: [],
+        setores: res.setor ? [res.setor] : [],
+        membros: [],
+      });
+      setActiveProjetoId(res.projeto.id);
+      setProjData({
+        requisitos: res.requisitos,
+        pendencias: res.pendencias,
+        evidencias: res.evidencias,
+        linksAcesso: [res.link],
+        auditLogs: [],
+        vwProntidao: [],
+        vwProntidaoNivel: [],
+        vwProntidaoSecao: [],
+        vwRequisitoPronto: [],
+      });
+      setLensMode('executor');
+      showToast(
+        'success',
+        'Acesso rápido liberado',
+        res.setor ? `Setor: ${res.setor.nome}` : res.unidade.nome
+      );
+    },
+    [showToast]
+  );
+
+  // Boot: resolve ?magic=token or restore Supabase auth session
   useEffect(() => {
     let mounted = true;
-
-    async function init() {
-      const params = new URLSearchParams(window.location.search);
-      const magicParam = params.get('magic');
-
-      if (supabase && isSupabaseConfigured) {
-        const { data } = await supabase.auth.getSession();
-        if (data.session?.user && mounted) {
-          const meta = data.session.user.user_metadata || {};
-          setSession({
-            userId: data.session.user.id,
-            email: data.session.user.email ?? '',
-            nome: (meta.full_name as string) || (meta.nome as string) || 'Consultor',
-            papel: (meta.papel as AuthSession['papel']) || 'consultor',
-            mode: 'supabase',
-          });
+    async function boot() {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const magicParam = params.get('magic');
+        if (magicParam) {
+          await handleEnterMagicToken(magicParam);
+          return;
         }
-      }
 
-      const data = await loadWorkspaceData(isSupabaseConfigured);
-      if (!mounted) return;
-      setWorkspace(data);
-      setActiveProjetoId(data.projetos[0]?.id ?? '');
-
-      if (magicParam) {
-        const foundLink = data.magicLinks.find(
-          (l) => l.token === magicParam && l.ativo
-        );
-        if (foundLink) {
-          setActiveMagicToken(foundLink.token);
-          setLensMode('executor');
-          setSession((prev) =>
-            prev ?? {
-              userId: 'magic-field-user',
-              email: 'equipe@instituicao.org.br',
-              nome: foundLink.titulo,
-              papel: 'executor',
-              mode: 'demo',
-            }
+        const ctx = await restoreAuthSession();
+        if (ctx && mounted) {
+          setAuthContext(ctx);
+          await loadConsultoriaAndInitialProjeto(ctx);
+        }
+      } catch (err) {
+        if (mounted) {
+          showToast(
+            'error',
+            'Falha ao restaurar sessão do Supabase',
+            formatSupabaseError(err)
           );
         }
+      } finally {
+        if (mounted) setBooting(false);
       }
-
-      setLoadingWorkspace(false);
     }
-
-    init();
+    boot();
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [handleEnterMagicToken, loadConsultoriaAndInitialProjeto, showToast]);
 
-  const updateWorkspace = useCallback(
-    (updater: (prev: WorkspaceState) => WorkspaceState) => {
-      setWorkspace((prev) => {
-        if (!prev) return prev;
-        const next = updater(prev);
-        saveLocalWorkspace(next);
-        return next;
-      });
-    },
-    []
-  );
-
-  const appendAuditLog = useCallback(
-    (
-      entry: Omit<AuditLogEntry, 'id' | 'created_at'>,
-      customUpdater?: (prev: WorkspaceState) => WorkspaceState
-    ) => {
-      const fullEntry: AuditLogEntry = {
-        ...entry,
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        created_at: new Date().toISOString(),
-      };
-      updateWorkspace((prev) => {
-        const base = customUpdater ? customUpdater(prev) : prev;
-        return {
-          ...base,
-          auditLogs: [fullEntry, ...base.auditLogs],
-        };
-      });
-      persistAuditRemote(fullEntry);
-    },
-    [updateWorkspace]
-  );
-
-  // Derived active project entities
-  const activeProjeto = useMemo(() => {
-    if (!workspace) return null;
-    return (
-      workspace.projetos.find((p) => p.id === activeProjetoId) ??
-      workspace.projetos[0] ??
-      null
-    );
-  }, [workspace, activeProjetoId]);
-
-  const activeUnidade = useMemo(() => {
-    if (!workspace || !activeProjeto) return null;
-    return (
-      workspace.unidades.find((u) => u.id === activeProjeto.unidade_id) ??
-      workspace.unidades[0] ??
-      null
-    );
-  }, [workspace, activeProjeto]);
-
-  const activeConsultoria = useMemo(() => {
-    if (!workspace || !activeProjeto) return null;
-    return (
-      workspace.consultorias.find((c) => c.id === activeProjeto.consultoria_id) ??
-      workspace.consultorias[0] ??
-      null
-    );
-  }, [workspace, activeProjeto]);
-
-  const activeFramework = useMemo(() => {
-    if (!workspace || !activeProjeto) return null;
-    return (
-      workspace.frameworks.find((f) => f.id === activeProjeto.framework_id) ??
-      workspace.frameworks[0] ??
-      null
-    );
-  }, [workspace, activeProjeto]);
-
-  const activeParametros: FrameworkParametros = useMemo(() => {
-    return (
-      activeProjeto?.parametros ??
-      activeFramework?.parametros ?? {
-        corte_n1_total: 80,
-        corte_n1_core: 100,
-        corte_n2_total: 80,
-        corte_n2_core: 100,
-        corte_n3_total: 90,
-        corte_n3_core: 100,
-      }
-    );
-  }, [activeProjeto, activeFramework]);
-
-  const projRequisitos = useMemo(
-    () =>
-      workspace && activeProjeto
-        ? workspace.requisitos.filter((r) => r.projeto_id === activeProjeto.id)
-        : [],
-    [workspace, activeProjeto]
-  );
-
-  const projAreas = useMemo(
-    () =>
-      workspace && activeProjeto
-        ? workspace.areas.filter((a) => a.projeto_id === activeProjeto.id)
-        : [],
-    [workspace, activeProjeto]
-  );
-
-  const projMembros = useMemo(
-    () =>
-      workspace && activeProjeto
-        ? workspace.membros.filter((m) => m.projeto_id === activeProjeto.id)
-        : [],
-    [workspace, activeProjeto]
-  );
-
-  const projEvidencias = useMemo(
-    () =>
-      workspace && activeProjeto
-        ? workspace.evidencias.filter((e) => e.projeto_id === activeProjeto.id)
-        : [],
-    [workspace, activeProjeto]
-  );
-
-  const projMagicLinks = useMemo(
-    () =>
-      workspace && activeProjeto
-        ? workspace.magicLinks.filter((l) => l.projeto_id === activeProjeto.id)
-        : [],
-    [workspace, activeProjeto]
-  );
-
-  const projLogs = useMemo(
-    () =>
-      workspace && activeProjeto
-        ? workspace.auditLogs.filter((l) => l.projeto_id === activeProjeto.id)
-        : [],
-    [workspace, activeProjeto]
-  );
-
-  const activeMagicLink = useMemo(
-    () =>
-      activeMagicToken
-        ? projMagicLinks.find((l) => l.token === activeMagicToken && l.ativo) ?? null
-        : null,
-    [projMagicLinks, activeMagicToken]
-  );
-
-  const drawerRequisito = useMemo(
-    () => projRequisitos.find((r) => r.id === drawerReqId) ?? null,
-    [projRequisitos, drawerReqId]
-  );
-
-  const pendingApprovalCount = useMemo(
-    () =>
-      projEvidencias.filter(
-        (e) => e.etapa === 'aguardando_gestor' || e.etapa === 'aguardando_consultor'
-      ).length,
-    [projEvidencias]
-  );
-
-  // Handlers
-  const handleAuthenticated = async (auth: AuthSession) => {
-    setSession(auth);
-    setLoadingWorkspace(true);
-    const data = await loadWorkspaceData(auth.mode === 'supabase');
-    setWorkspace(data);
-    setActiveProjetoId(data.projetos[0]?.id ?? '');
-    setLoadingWorkspace(false);
-  };
-
-  const handleEnterMagicToken = (token: string) => {
-    if (!workspace) return;
-    const found = workspace.magicLinks.find((l) => l.token === token && l.ativo);
-    if (!found) return;
-    setActiveMagicToken(found.token);
-    setLensMode('executor');
-    setSession({
-      userId: 'magic-field-user',
-      email: 'equipe@instituicao.org.br',
-      nome: found.titulo,
-      papel: 'executor',
-      mode: 'demo',
-    });
+  const handleAuthenticated = async (ctx: AuthContext) => {
+    setAuthContext(ctx);
+    setMagicSession(null);
+    setLensMode('consultor');
+    setBooting(true);
+    try {
+      await loadConsultoriaAndInitialProjeto(ctx);
+    } catch (err) {
+      showToast(
+        'error',
+        'Erro ao carregar catálogo da consultoria (verifique RLS)',
+        formatSupabaseError(err)
+      );
+    } finally {
+      setBooting(false);
+    }
   };
 
   const handleSignOut = async () => {
-    await signOutSupabase();
-    setSession(null);
-    setActiveMagicToken(null);
+    try {
+      await signOutSupabase();
+    } catch (err) {
+      showToast('error', 'Erro ao encerrar sessão', formatSupabaseError(err));
+    }
+    setAuthContext(null);
+    setCatalog(null);
+    setProjData(null);
+    setMagicSession(null);
+    setActiveProjetoId('');
     setLensMode('consultor');
   };
 
-  const handleSaveParametros = (next: FrameworkParametros) => {
-    if (!activeProjeto || !session) return;
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: 'Governança & Projeto',
-        acao: 'ATUALIZOU_PARAMETROS_ONA',
-        entidade: 'Framework',
-        entidade_codigo: 'frameworks.parametros',
-        canal: 'Web',
-        detalhes: `Cortes atualizados: N1 ${next.corte_n1_total}%/${next.corte_n1_core}%, N2 ${next.corte_n2_total}%/${next.corte_n2_core}%, N3 ${next.corte_n3_total}%/${next.corte_n3_core}%`,
-      },
-      (prev) => ({
-        ...prev,
-        projetos: prev.projetos.map((p) =>
-          p.id === activeProjeto.id ? { ...p, parametros: next } : p
-        ),
-        frameworks: prev.frameworks.map((f) =>
-          f.id === activeProjeto.framework_id ? { ...f, parametros: next } : f
-        ),
-      })
+  // Derived active entities
+  const activeProjeto = useMemo(() => {
+    if (!catalog) return null;
+    return (
+      catalog.projetos.find((p) => p.id === activeProjetoId) ??
+      catalog.projetos[0] ??
+      null
     );
+  }, [catalog, activeProjetoId]);
+
+  const activeUnidade = useMemo(() => {
+    if (!catalog || !activeProjeto) return null;
+    return catalog.unidades.find((u) => u.id === activeProjeto.unidade_id) ?? null;
+  }, [catalog, activeProjeto]);
+
+  const activeCliente = useMemo(() => {
+    if (!catalog || !activeUnidade) return null;
+    return catalog.clientes.find((c) => c.id === activeUnidade.cliente_id) ?? null;
+  }, [catalog, activeUnidade]);
+
+  const activeFramework = useMemo(() => {
+    if (!catalog || !activeProjeto) return null;
+    return catalog.frameworks.find((f) => f.id === activeProjeto.framework_id) ?? null;
+  }, [catalog, activeProjeto]);
+
+  const unitSetores = useMemo(() => {
+    if (!catalog) return [];
+    if (!activeUnidade) return catalog.setores;
+    return catalog.setores.filter((s) => s.unidade_id === activeUnidade.id);
+  }, [catalog, activeUnidade]);
+
+  const pendingApprovalCount = useMemo(
+    () =>
+      (projData?.evidencias ?? []).filter(
+        (e) => e.status === 'pendente' || e.status === 'em_revisao'
+      ).length,
+    [projData]
+  );
+
+  const drawerRequisito = useMemo(
+    () => (projData?.requisitos ?? []).find((r) => r.id === drawerReqId) ?? null,
+    [projData, drawerReqId]
+  );
+
+  const actorName =
+    authContext?.membro.nome ?? magicSession?.link.destinatario ?? 'Usuário';
+
+  // --- MUTATION HANDLERS (ALL REAL SUPABASE) ---
+
+  const handleCreateCliente = async (nome: string) => {
+    if (!authContext) return;
+    try {
+      const cli = await createCliente(
+        authContext.membro.consultoria_id,
+        nome,
+        actorName
+      );
+      setCatalog((prev) =>
+        prev ? { ...prev, clientes: [...prev.clientes, cli] } : prev
+      );
+      showToast('success', 'Cliente cadastrado', cli.nome);
+    } catch (err) {
+      showToast('error', 'Erro ao cadastrar cliente', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleUpdateRequisito = (updated: ProjetoRequisito, actionLabel: string) => {
-    if (!activeProjeto || !session) return;
-    const prevReq = projRequisitos.find((r) => r.id === updated.id);
-    const areaName =
-      projAreas.find((a) => a.id === updated.area_id)?.nome ?? 'Sem área';
-
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: areaName,
-        acao: actionLabel,
-        entidade: 'Requisito',
-        entidade_codigo: updated.codigo,
-        canal: 'Web',
-        detalhes: `Situação: ${updated.situacao} · Escopo: ${
-          updated.escopo === 'rede' ? 'Herdado da Rede' : 'Execução Local'
-        }`,
-        antes: prevReq?.situacao,
-        depois: updated.situacao,
-      },
-      (prev) => ({
-        ...prev,
-        requisitos: prev.requisitos.map((r) => (r.id === updated.id ? updated : r)),
-      })
-    );
-    persistRequisitoRemote(updated);
+  const handleCreateUnidade = async (payload: {
+    cliente_id: string;
+    nome: string;
+    cidade_uf: string;
+  }) => {
+    if (!authContext) return;
+    try {
+      const uni = await createUnidade(
+        {
+          consultoria_id: authContext.membro.consultoria_id,
+          ...payload,
+        },
+        actorName
+      );
+      setCatalog((prev) =>
+        prev ? { ...prev, unidades: [...prev.unidades, uni] } : prev
+      );
+      showToast('success', 'Unidade cadastrada', `${uni.nome} (${uni.cidade_uf})`);
+    } catch (err) {
+      showToast('error', 'Erro ao cadastrar unidade', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleQuickChangeSituacao = (reqId: string, nextSituacao: SituacaoRequisito) => {
-    const req = projRequisitos.find((r) => r.id === reqId);
-    if (!req || req.situacao === nextSituacao) return;
-
-    const needs5W2H = nextSituacao === 'parcial' || nextSituacao === 'nao_atende';
-    const nextPlano = needs5W2H
-      ? req.plano_5w2h ?? {
-          what: `Adequar rotina e evidência para o item ${req.codigo}`,
-          why: req.is_core
-            ? 'Requisito CORE obrigatório para certificação ONA'
-            : 'Adequação ao padrão OPSS 2026–2029',
-          where: projAreas.find((a) => a.id === req.area_id)?.nome ?? (activeUnidade?.nome || 'Unidade Operacional'),
-          when: req.prazo ?? '2026-12-28',
-          who: projMembros.find((m) => m.id === req.responsavel_id)?.nome ?? 'Gestor da área',
-          how: req.orientacao_evidencia,
-          how_much: 'Sem custo adicional',
-          status: 'aberto' as const,
-        }
-      : null;
-
-    handleUpdateRequisito(
-      {
-        ...req,
-        situacao: nextSituacao,
-        plano_5w2h: nextPlano,
-        updated_at: new Date().toISOString(),
-      },
-      'MOVEU_KANBAN_REQUISITO'
-    );
-  };
-
-  const handleUploadEvidencia = (payload: {
-    projeto_requisito_id: string;
-    area_id: string | null;
+  const handleCreateProjeto = async (payload: {
+    unidade_id: string;
+    framework_id: string;
     titulo: string;
-    observacao: string;
-    arquivo_nome: string;
-    arquivo_tipo: string;
-    arquivo_url: string;
+    nivel_alvo: OnaNivel;
+    data_alvo: string;
+    perfil_ids: string[];
+  }) => {
+    if (!authContext || !catalog) return;
+    try {
+      const uniSetores = catalog.setores.filter(
+        (s) => s.unidade_id === payload.unidade_id
+      );
+      const res = await createProjetoWithClone(
+        {
+          consultoria_id: authContext.membro.consultoria_id,
+          ...payload,
+        },
+        uniSetores,
+        actorName
+      );
+      setCatalog((prev) =>
+        prev
+          ? {
+              ...prev,
+              projetos: [res.projeto, ...prev.projetos],
+              unidadePerfis: res.unidadePerfis,
+            }
+          : prev
+      );
+      setActiveProjetoId(res.projeto.id);
+      setActiveView('dashboard');
+      await loadProjetoWorkspace(res.projeto.id);
+      showToast(
+        'success',
+        'Projeto criado com sucesso',
+        `${res.clonedCount} requisitos clonados de framework_requisitos.`
+      );
+    } catch (err) {
+      showToast(
+        'error',
+        'Erro ao criar projeto ou clonar requisitos',
+        formatSupabaseError(err)
+      );
+      throw err;
+    }
+  };
+
+  const handleUpdateFrameworkParametros = async (
+    frameworkId: string,
+    parametros: FrameworkParametros
+  ) => {
+    if (!authContext) return;
+    try {
+      const updatedFw = await updateFrameworkParametrosReal(
+        frameworkId,
+        authContext.membro.consultoria_id,
+        parametros,
+        actorName,
+        activeProjeto?.id ?? null
+      );
+      setCatalog((prev) =>
+        prev
+          ? {
+              ...prev,
+              frameworks: prev.frameworks.map((f) =>
+                f.id === frameworkId ? updatedFw : f
+              ),
+            }
+          : prev
+      );
+      showToast('success', 'Parâmetros atualizados', 'Cortes salvos em frameworks.parametros.');
+    } catch (err) {
+      showToast('error', 'Erro ao atualizar parâmetros', formatSupabaseError(err));
+      throw err;
+    }
+  };
+
+  const handleImportFrameworkCsv = async (payload: {
+    nome: string;
+    versao: string;
+    parametros: FrameworkParametros;
+    rows: CsvFrameworkRow[];
+  }) => {
+    if (!authContext) return;
+    try {
+      const res = await importFrameworkFromCsvReal(
+        {
+          consultoria_id: authContext.membro.consultoria_id,
+          ...payload,
+        },
+        actorName
+      );
+      setCatalog((prev) =>
+        prev
+          ? { ...prev, frameworks: [res.framework, ...prev.frameworks] }
+          : prev
+      );
+      showToast(
+        'success',
+        'Framework importado via CSV',
+        `${res.importedCount} requisitos inseridos em framework_requisitos.`
+      );
+    } catch (err) {
+      showToast('error', 'Erro ao importar CSV', formatSupabaseError(err));
+      throw err;
+    }
+  };
+
+  const handleSaveRequisito = async (
+    reqId: string,
+    patch: {
+      situacao: SituacaoRequisito;
+      aplicavel: boolean;
+      justificativa_na: string | null;
+      setor_id: string | null;
+      observacao: string | null;
+    }
+  ) => {
+    if (!activeProjeto || !projData) return;
+    const prevReq = projData.requisitos.find((r) => r.id === reqId);
+    try {
+      const updated = await updateRequisitoReal(
+        reqId,
+        activeProjeto.consultoria_id,
+        activeProjeto.id,
+        patch,
+        prevReq
+          ? { situacao: prevReq.situacao, aplicavel: prevReq.aplicavel }
+          : null,
+        actorName
+      );
+      setProjData((prev) =>
+        prev
+          ? {
+              ...prev,
+              requisitos: prev.requisitos.map((r) => (r.id === reqId ? updated : r)),
+            }
+          : prev
+      );
+      await loadProjetoWorkspace(activeProjeto.id);
+      showToast('success', 'Requisito salvo', `${updated.codigo} atualizado no Supabase.`);
+    } catch (err) {
+      showToast('error', 'Erro ao atualizar requisito', formatSupabaseError(err));
+      throw err;
+    }
+  };
+
+  const handleQuickChangeSituacao = async (
+    reqId: string,
+    nextCol: SituacaoRequisito | 'nao_aplicavel'
+  ) => {
+    if (!activeProjeto || !projData) return;
+    const req = projData.requisitos.find((r) => r.id === reqId);
+    if (!req) return;
+
+    const patch =
+      nextCol === 'nao_aplicavel'
+        ? {
+            aplicavel: false,
+            justificativa_na:
+              req.justificativa_na ?? 'Marcado como N/A no quadro Kanban',
+          }
+        : {
+            aplicavel: true,
+            situacao: nextCol,
+            justificativa_na: null,
+          };
+
+    try {
+      const updated = await updateRequisitoReal(
+        req.id,
+        activeProjeto.consultoria_id,
+        activeProjeto.id,
+        patch,
+        { situacao: req.situacao, aplicavel: req.aplicavel },
+        actorName,
+        'MOVEU_KANBAN_REQUISITO'
+      );
+      setProjData((prev) =>
+        prev
+          ? {
+              ...prev,
+              requisitos: prev.requisitos.map((r) => (r.id === req.id ? updated : r)),
+            }
+          : prev
+      );
+      await loadProjetoWorkspace(activeProjeto.id);
+    } catch (err) {
+      showToast('error', 'Erro ao mover requisito no Kanban', formatSupabaseError(err));
+    }
+  };
+
+  const handleMarcarSecaoNA = async (secao: string, justificativa: string) => {
+    if (!activeProjeto) return;
+    try {
+      await marcarSecaoNaoAplicavelReal(
+        activeProjeto.consultoria_id,
+        activeProjeto.id,
+        secao,
+        justificativa,
+        actorName
+      );
+      await loadProjetoWorkspace(activeProjeto.id);
+      showToast('success', 'Seção marcada como N/A', secao);
+    } catch (err) {
+      showToast('error', 'Erro ao marcar seção como N/A', formatSupabaseError(err));
+      throw err;
+    }
+  };
+
+  const handleCreatePendencia = async (payload: {
+    requisito_id: string | null;
+    setor_id: string | null;
+    titulo: string;
+    responsavel_nome: string | null;
+    responsavel_contato: string | null;
+    prazo: string | null;
+  }) => {
+    if (!activeProjeto) return;
+    try {
+      const pend = await createPendenciaReal(
+        {
+          consultoria_id: activeProjeto.consultoria_id,
+          projeto_id: activeProjeto.id,
+          unidade_id: activeProjeto.unidade_id,
+          setor_id: payload.setor_id,
+          requisito_id: payload.requisito_id,
+          titulo: payload.titulo,
+          responsavel_nome: payload.responsavel_nome,
+          responsavel_contato: payload.responsavel_contato,
+          prazo: payload.prazo,
+          origem: 'cockpit',
+        },
+        actorName
+      );
+      setProjData((prev) =>
+        prev ? { ...prev, pendencias: [pend, ...prev.pendencias] } : prev
+      );
+      showToast('success', 'Pendência criada', pend.titulo);
+    } catch (err) {
+      showToast('error', 'Erro ao criar pendência', formatSupabaseError(err));
+      throw err;
+    }
+  };
+
+  const handleUpdatePendenciaStatus = async (
+    pendenciaId: string,
+    status: StatusPendencia
+  ) => {
+    if (!activeProjeto) return;
+    try {
+      const updated = await updatePendenciaStatusReal(
+        pendenciaId,
+        activeProjeto.consultoria_id,
+        activeProjeto.id,
+        status,
+        actorName
+      );
+      setProjData((prev) =>
+        prev
+          ? {
+              ...prev,
+              pendencias: prev.pendencias.map((p) =>
+                p.id === pendenciaId ? updated : p
+              ),
+            }
+          : prev
+      );
+    } catch (err) {
+      showToast('error', 'Erro ao atualizar pendência', formatSupabaseError(err));
+    }
+  };
+
+  const handleUploadEvidencia = async (payload: {
+    requisito_id: string;
+    setor_id: string | null;
+    file: File;
     contem_dado_pessoal: boolean;
-    lgpd_confirmado: boolean;
-    canal: 'Web' | 'Link Mágico';
     enviado_por?: string;
   }) => {
-    if (!activeProjeto || !session) return;
-    const req = projRequisitos.find((r) => r.id === payload.projeto_requisito_id);
-    const areaName =
-      projAreas.find((a) => a.id === payload.area_id)?.nome ?? 'Geral';
-
-    const newEv: Evidencia = {
-      id: `ev-${Date.now()}`,
-      projeto_id: activeProjeto.id,
-      projeto_requisito_id: payload.projeto_requisito_id,
-      area_id: payload.area_id,
-      titulo: payload.titulo,
-      observacao: payload.observacao,
-      arquivo_nome: payload.arquivo_nome,
-      arquivo_tipo: payload.arquivo_tipo,
-      arquivo_url: payload.arquivo_url,
-      contem_dado_pessoal: payload.contem_dado_pessoal,
-      lgpd_confirmado: payload.lgpd_confirmado,
-      etapa: 'aguardando_gestor',
-      enviado_por: payload.enviado_por ?? session.nome,
-      enviado_canal: payload.canal,
-      enviado_em: new Date().toISOString(),
-    };
-
-    appendAuditLog(
-      {
+    if (!activeProjeto) return;
+    try {
+      const ev = await uploadEvidenciaReal({
+        consultoria_id: activeProjeto.consultoria_id,
         projeto_id: activeProjeto.id,
-        usuario_nome: newEv.enviado_por,
-        usuario_papel: payload.canal === 'Link Mágico' ? 'Executor (Ponta)' : 'Consultor/Gestor',
-        area_nome: areaName,
-        acao: 'ENVIOU_EVIDENCIA',
-        entidade: 'Evidência',
-        entidade_codigo: req?.codigo,
-        canal: payload.canal,
-        detalhes: `Evidência "${newEv.titulo}" enviada com termo LGPD confirmado`,
-        depois: 'aguardando_gestor',
-      },
-      (prev) => ({
-        ...prev,
-        evidencias: [newEv, ...prev.evidencias],
-      })
-    );
-    persistEvidenciaRemote(newEv, true);
+        unidade_id: activeProjeto.unidade_id,
+        setor_id: payload.setor_id,
+        requisito_id: payload.requisito_id,
+        file: payload.file,
+        enviado_por: payload.enviado_por ?? actorName,
+        contem_dado_pessoal: payload.contem_dado_pessoal,
+      });
+      setProjData((prev) =>
+        prev ? { ...prev, evidencias: [ev, ...prev.evidencias] } : prev
+      );
+      showToast('success', 'Evidência enviada', 'Arquivo gravado no Storage e tabela evidencias.');
+    } catch (err) {
+      showToast('error', 'Erro ao enviar evidência', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleMarcarSubsecaoNA = (subsecaoCodigo: string, justificativa: string) => {
-    if (!activeProjeto || !session) return;
-    const affected = projRequisitos.filter((r) => r.subsecao_codigo === subsecaoCodigo);
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: 'Governança & Perfis',
-        acao: 'SUBSECAO_MARCADA_NA',
-        entidade: 'Subseção',
-        entidade_codigo: subsecaoCodigo,
-        canal: 'Web',
-        detalhes: `${affected.length} itens marcados como N/A preservando histórico. Justificativa: ${justificativa}`,
-        depois: 'nao_aplicavel',
-      },
-      (prev) => ({
-        ...prev,
-        requisitos: prev.requisitos.map((r) =>
-          r.projeto_id === activeProjeto.id && r.subsecao_codigo === subsecaoCodigo
-            ? {
-                ...r,
-                situacao: 'nao_aplicavel',
-                justificativa_na: justificativa,
-                updated_at: new Date().toISOString(),
-              }
-            : r
-        ),
-      })
-    );
-  };
-
-  const handleSavePerfis = (perfisIds: string[]) => {
-    if (!activeProjeto || !session) return;
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: 'Configuração da Unidade',
-        acao: 'ATUALIZOU_PERFIS_ONA',
-        entidade: 'Projeto',
-        entidade_codigo: activeProjeto.nome,
-        canal: 'Web',
-        detalhes: `${perfisIds.length} perfis ONA OPSS habilitados na unidade sem perda de histórico`,
-        antes: `${activeProjeto.perfis_selecionados.length} perfis`,
-        depois: `${perfisIds.length} perfis`,
-      },
-      (prev) => ({
-        ...prev,
-        projetos: prev.projetos.map((p) =>
-          p.id === activeProjeto.id ? { ...p, perfis_selecionados: perfisIds } : p
-        ),
-      })
-    );
-  };
-
-  const handleCreateSetorCustomizado = (nome: string, escopo: EscopoRequisito) => {
-    if (!activeProjeto || !session) return;
-    const newArea: Area = {
-      id: `area-${Date.now()}`,
-      projeto_id: activeProjeto.id,
-      nome,
-      gestor_nome: null,
-      gestor_email: null,
-      customizada: true,
-      escopo_padrao: escopo,
-    };
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: nome,
-        acao: 'CRIOU_SETOR_CUSTOMIZADO',
-        entidade: 'Área',
-        canal: 'Web',
-        detalhes: `Setor customizado "${nome}" criado (${escopo === 'rede' ? 'Rede' : 'Unidade'})`,
-      },
-      (prev) => ({
-        ...prev,
-        areas: [...prev.areas, newArea],
-      })
-    );
-  };
-
-  const handleToggleEscopoRequisito = (reqId: string, nextEscopo: EscopoRequisito) => {
-    const req = projRequisitos.find((r) => r.id === reqId);
-    if (!req) return;
-    handleUpdateRequisito(
-      { ...req, escopo: nextEscopo, updated_at: new Date().toISOString() },
-      'ALTEROU_ESCOPO_REDE_UNIDADE'
-    );
-  };
-
-  const handleCreateArea = (payload: {
-    nome: string;
-    gestor_nome: string | null;
-    gestor_email: string | null;
-    escopo_padrao: EscopoRequisito;
+  const handleRevisarEvidencia = async (payload: {
+    evidencia_id: string;
+    status: StatusEvidencia;
+    motivo_devolucao?: MotivoDevolucao | string | null;
   }) => {
-    if (!activeProjeto || !session) return;
-    const newArea: Area = {
-      id: `area-${Date.now()}`,
-      projeto_id: activeProjeto.id,
-      ...payload,
-    };
-    appendAuditLog(
-      {
+    if (!activeProjeto) return;
+    try {
+      const updated = await revisarEvidenciaReal({
+        evidencia_id: payload.evidencia_id,
+        consultoria_id: activeProjeto.consultoria_id,
         projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: payload.nome,
-        acao: 'CRIOU_AREA',
-        entidade: 'Área',
-        canal: 'Web',
-        detalhes: payload.gestor_nome
-          ? `Área criada com gestor ${payload.gestor_nome}`
-          : 'Área criada em modo progressivo (gestor pendente de vínculo)',
-      },
-      (prev) => ({
-        ...prev,
-        areas: [...prev.areas, newArea],
-      })
-    );
+        status: payload.status,
+        motivo_devolucao: payload.motivo_devolucao,
+        revisado_por: actorName,
+      });
+      setProjData((prev) =>
+        prev
+          ? {
+              ...prev,
+              evidencias: prev.evidencias.map((e) =>
+                e.id === payload.evidencia_id ? updated : e
+              ),
+            }
+          : prev
+      );
+      await loadProjetoWorkspace(activeProjeto.id);
+      showToast('success', 'Evidência atualizada', `Status: ${updated.status}`);
+    } catch (err) {
+      showToast('error', 'Erro ao revisar evidência', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleUpdateAreaGestor = (
-    areaId: string,
-    gestorNome: string,
-    gestorEmail: string
-  ) => {
-    if (!activeProjeto || !session) return;
-    const area = projAreas.find((a) => a.id === areaId);
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: area?.nome ?? 'Área',
-        acao: 'VINCULOU_GESTOR_AREA',
-        entidade: 'Área',
-        canal: 'Web',
-        detalhes: `Gestor principal definido: ${gestorNome}`,
-      },
-      (prev) => ({
-        ...prev,
-        areas: prev.areas.map((a) =>
-          a.id === areaId
-            ? { ...a, gestor_nome: gestorNome, gestor_email: gestorEmail || null }
-            : a
-        ),
-      })
-    );
+  const handleSavePerfis = async (perfilIds: string[]) => {
+    if (!authContext || !activeUnidade) return;
+    try {
+      const updatedPerfis = await saveUnidadePerfis(
+        authContext.membro.consultoria_id,
+        activeUnidade.id,
+        perfilIds,
+        actorName,
+        activeProjeto?.id ?? null
+      );
+      setCatalog((prev) =>
+        prev ? { ...prev, unidadePerfis: updatedPerfis } : prev
+      );
+      showToast(
+        'success',
+        'Perfis salvos',
+        `${perfilIds.length} perfis atualizados em unidade_perfis.`
+      );
+    } catch (err) {
+      showToast('error', 'Erro ao salvar perfis da unidade', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleAddMembro = (payload: {
-    area_id: string;
+  const handleCreateSetor = async (payload: {
     nome: string;
-    cargo: string;
-    email: string;
-    papel: Membro['papel'];
+    responsavel_nome: string | null;
+    responsavel_contato: string | null;
   }) => {
-    if (!activeProjeto || !session) return;
-    const area = projAreas.find((a) => a.id === payload.area_id);
-    const newMembro: Membro = {
-      id: `mem-${Date.now()}`,
-      projeto_id: activeProjeto.id,
-      ...payload,
-    };
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: area?.nome ?? 'Equipe',
-        acao: 'ADICIONOU_MEMBRO',
-        entidade: 'Equipe',
-        canal: 'Web',
-        detalhes: `${payload.nome} (${payload.cargo}) adicionado como ${payload.papel}`,
-      },
-      (prev) => ({
-        ...prev,
-        membros: [...prev.membros, newMembro],
-      })
-    );
+    if (!authContext || !activeUnidade) return;
+    try {
+      const setor = await createSetorReal(
+        {
+          consultoria_id: authContext.membro.consultoria_id,
+          unidade_id: activeUnidade.id,
+          ...payload,
+        },
+        actorName,
+        activeProjeto?.id ?? null
+      );
+      setCatalog((prev) =>
+        prev ? { ...prev, setores: [...prev.setores, setor] } : prev
+      );
+      showToast('success', 'Setor criado', setor.nome);
+    } catch (err) {
+      showToast('error', 'Erro ao criar setor', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleDelegateRequisito = (
-    reqId: string,
-    areaId: string,
-    membroId: string,
-    prazo: string
+  const handleUpdateSetorResponsavel = async (
+    setorId: string,
+    responsavelNome: string,
+    responsavelContato: string
   ) => {
-    const req = projRequisitos.find((r) => r.id === reqId);
-    if (!req) return;
-    handleUpdateRequisito(
-      {
-        ...req,
-        area_id: areaId,
-        responsavel_id: membroId || null,
-        prazo,
-        updated_at: new Date().toISOString(),
-      },
-      'DELEGOU_REQUISITO'
-    );
+    if (!authContext) return;
+    try {
+      const updated = await updateSetorResponsavelReal(
+        setorId,
+        authContext.membro.consultoria_id,
+        responsavelNome,
+        responsavelContato,
+        actorName,
+        activeProjeto?.id ?? null
+      );
+      setCatalog((prev) =>
+        prev
+          ? {
+              ...prev,
+              setores: prev.setores.map((s) => (s.id === setorId ? updated : s)),
+            }
+          : prev
+      );
+      showToast('success', 'Responsável vinculado', updated.nome);
+    } catch (err) {
+      showToast('error', 'Erro ao atualizar setor', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleCreateMagicLink = (payload: {
-    area_id: string;
-    membro_id: string | null;
-    titulo: string;
+  const handleAddMembro = async (payload: {
+    nome: string;
+    papel: string;
+    setor_id: string | null;
+  }) => {
+    if (!authContext) return;
+    try {
+      const mem = await createMembroReal(
+        {
+          consultoria_id: authContext.membro.consultoria_id,
+          nome: payload.nome,
+          papel: payload.papel,
+          unidade_id: activeUnidade?.id ?? null,
+          setor_id: payload.setor_id,
+        },
+        actorName,
+        activeProjeto?.id ?? null
+      );
+      setCatalog((prev) =>
+        prev ? { ...prev, membros: [...prev.membros, mem] } : prev
+      );
+      showToast('success', 'Membro adicionado', `${mem.nome} (${mem.papel})`);
+    } catch (err) {
+      showToast('error', 'Erro ao adicionar membro', formatSupabaseError(err));
+      throw err;
+    }
+  };
+
+  const handleDelegateRequisito = async (payload: {
+    requisito_id: string;
+    setor_id: string;
+    responsavel_nome: string | null;
+    responsavel_contato: string | null;
+    prazo: string | null;
+  }) => {
+    if (!activeProjeto || !projData) return;
+    const req = projData.requisitos.find((r) => r.id === payload.requisito_id);
+    if (!req) return;
+    try {
+      await updateRequisitoReal(
+        req.id,
+        activeProjeto.consultoria_id,
+        activeProjeto.id,
+        { setor_id: payload.setor_id },
+        { setor_id: req.setor_id },
+        actorName,
+        'DELEGOU_REQUISITO_SETOR'
+      );
+      await createPendenciaReal(
+        {
+          consultoria_id: activeProjeto.consultoria_id,
+          projeto_id: activeProjeto.id,
+          unidade_id: activeProjeto.unidade_id,
+          setor_id: payload.setor_id,
+          requisito_id: req.id,
+          titulo: `Entrega ${req.codigo}: ${req.titulo_humano}`,
+          responsavel_nome: payload.responsavel_nome,
+          responsavel_contato: payload.responsavel_contato,
+          prazo: payload.prazo,
+          origem: 'delegacao',
+        },
+        actorName
+      );
+      await loadProjetoWorkspace(activeProjeto.id);
+      showToast('success', 'Requisito delegado', `${req.codigo} atribuído com pendência.`);
+    } catch (err) {
+      showToast('error', 'Erro ao delegar requisito', formatSupabaseError(err));
+      throw err;
+    }
+  };
+
+  const handleCreateLinkAcesso = async (payload: {
+    setor_id: string | null;
+    destinatario: string;
     expira_em: string;
   }) => {
-    if (!activeProjeto || !session) return;
-    const area = projAreas.find((a) => a.id === payload.area_id);
-    const token = `lucy-pp-${Math.random().toString(36).slice(2, 8)}`;
-    const newLink: MagicLink = {
-      id: `ml-${Date.now()}`,
-      projeto_id: activeProjeto.id,
-      area_id: payload.area_id,
-      membro_id: payload.membro_id,
-      titulo: payload.titulo,
-      token,
-      expira_em: payload.expira_em,
-      ativo: true,
-      acessos: 0,
-      created_at: new Date().toISOString(),
-    };
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: area?.nome ?? 'Área',
-        acao: 'GEROU_LINK_MAGICO',
-        entidade: 'Link Mágico',
-        entidade_codigo: token,
-        canal: 'Web',
-        detalhes: `Link Mágico "${payload.titulo}" válido até ${payload.expira_em}`,
-      },
-      (prev) => ({
-        ...prev,
-        magicLinks: [newLink, ...prev.magicLinks],
-      })
-    );
+    if (!activeProjeto) {
+      throw new Error('Selecione um projeto ativo antes de gerar o Link de Acesso.');
+    }
+    try {
+      const res = await createLinkAcessoReal(
+        {
+          consultoria_id: activeProjeto.consultoria_id,
+          projeto_id: activeProjeto.id,
+          ...payload,
+        },
+        actorName
+      );
+      setProjData((prev) =>
+        prev ? { ...prev, linksAcesso: [res.link, ...prev.linksAcesso] } : prev
+      );
+      showToast('success', 'Link de acesso criado', payload.destinatario);
+      return res;
+    } catch (err) {
+      showToast('error', 'Erro ao gerar link de acesso', formatSupabaseError(err));
+      throw err;
+    }
   };
 
-  const handleRevokeMagicLink = (linkId: string) => {
-    if (!activeProjeto || !session) return;
-    const link = projMagicLinks.find((l) => l.id === linkId);
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: 'Segurança de Acesso',
-        acao: 'REVOGOU_LINK_MAGICO',
-        entidade: 'Link Mágico',
-        entidade_codigo: link?.token,
-        canal: 'Web',
-        detalhes: `Token "${link?.titulo ?? linkId}" revogado imediatamente`,
-        antes: 'ativo',
-        depois: 'revogado',
-      },
-      (prev) => ({
-        ...prev,
-        magicLinks: prev.magicLinks.map((l) =>
-          l.id === linkId ? { ...l, ativo: false } : l
-        ),
-      })
-    );
+  const handleRevokeLinkAcesso = async (linkId: string) => {
+    if (!activeProjeto) return;
+    try {
+      const updated = await revogarLinkAcessoReal(
+        linkId,
+        activeProjeto.consultoria_id,
+        activeProjeto.id,
+        actorName
+      );
+      setProjData((prev) =>
+        prev
+          ? {
+              ...prev,
+              linksAcesso: prev.linksAcesso.map((l) =>
+                l.id === linkId ? updated : l
+              ),
+            }
+          : prev
+      );
+      showToast('info', 'Link revogado', 'O token foi invalidado imediatamente.');
+    } catch (err) {
+      showToast('error', 'Erro ao revogar link', formatSupabaseError(err));
+    }
   };
 
-  const handleAvancarEtapaEvidencia = (
-    evidenciaId: string,
-    nextEtapa: 'aguardando_consultor' | 'aprovada'
-  ) => {
-    if (!activeProjeto || !session) return;
-    const ev = projEvidencias.find((e) => e.id === evidenciaId);
-    if (!ev) return;
-    const req = projRequisitos.find((r) => r.id === ev.projeto_requisito_id);
-    const areaName = projAreas.find((a) => a.id === ev.area_id)?.nome ?? 'Área';
-
-    const updatedEv: Evidencia = {
-      ...ev,
-      etapa: nextEtapa,
-      conferido_por:
-        nextEtapa === 'aguardando_consultor' ? session.nome : ev.conferido_por,
-      aprovado_por: nextEtapa === 'aprovada' ? session.nome : ev.aprovado_por,
-    };
-
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel:
-          nextEtapa === 'aguardando_consultor' ? 'Gestor de Área' : 'Consultor ONA',
-        area_nome: areaName,
-        acao:
-          nextEtapa === 'aguardando_consultor'
-            ? 'CONFERIU_EVIDENCIA'
-            : 'APROVOU_EVIDENCIA',
-        entidade: 'Evidência',
-        entidade_codigo: req?.codigo,
-        canal: 'Web',
-        detalhes:
-          nextEtapa === 'aprovada'
-            ? `Evidência "${ev.titulo}" aprovada para Dia da Visita IAC`
-            : `Evidência "${ev.titulo}" conferida pelo gestor e enviada ao consultor`,
-        antes: ev.etapa,
-        depois: nextEtapa,
-      },
-      (prev) => ({
-        ...prev,
-        evidencias: prev.evidencias.map((item) =>
-          item.id === evidenciaId ? updatedEv : item
-        ),
-        requisitos:
-          nextEtapa === 'aprovada' && req && req.situacao === 'pendente'
-            ? prev.requisitos.map((r) =>
-                r.id === req.id
-                  ? { ...r, situacao: 'atende', updated_at: new Date().toISOString() }
-                  : r
-              )
-            : prev.requisitos,
-      })
-    );
-    persistEvidenciaRemote(updatedEv, false);
-  };
-
-  const handleDevolverEvidencia = (
-    evidenciaId: string,
-    motivo: MotivoDevolucao,
-    comentario: string
-  ) => {
-    if (!activeProjeto || !session) return;
-    const ev = projEvidencias.find((e) => e.id === evidenciaId);
-    if (!ev) return;
-    const req = projRequisitos.find((r) => r.id === ev.projeto_requisito_id);
-    const areaName = projAreas.find((a) => a.id === ev.area_id)?.nome ?? 'Área';
-
-    const updatedEv: Evidencia = {
-      ...ev,
-      etapa: 'devolvida',
-      motivo_devolucao: motivo,
-      comentario_revisao: comentario || undefined,
-    };
-
-    appendAuditLog(
-      {
-        projeto_id: activeProjeto.id,
-        usuario_nome: session.nome,
-        usuario_papel: 'Consultor ONA',
-        area_nome: areaName,
-        acao: 'DEVOLVEU_EVIDENCIA',
-        entidade: 'Evidência',
-        entidade_codigo: req?.codigo,
-        canal: 'Web',
-        detalhes: `Devolução estruturada: ${motivo}${comentario ? ` — ${comentario}` : ''}`,
-        antes: ev.etapa,
-        depois: 'devolvida',
-      },
-      (prev) => ({
-        ...prev,
-        evidencias: prev.evidencias.map((item) =>
-          item.id === evidenciaId ? updatedEv : item
-        ),
-      })
-    );
-    persistEvidenciaRemote(updatedEv, false);
-  };
-
-  const handleCreateProjeto = async (input: CreateProjetoInput) => {
-    if (!workspace || !session) return;
-    const result = await createProjetoDireto(input, workspace, session.nome);
-    updateWorkspace((prev) => ({
-      ...prev,
-      projetos: [result.projeto, ...prev.projetos],
-      requisitos: [...result.clonedRequisitos, ...prev.requisitos],
-      areas: [...result.clonedAreas, ...prev.areas],
-      auditLogs: [result.logEntry, ...prev.auditLogs],
-    }));
-    setActiveProjetoId(result.projeto.id);
-    setActiveView('dashboard');
-  };
-
-  if (loadingWorkspace || !workspace) {
+  if (booting) {
     return (
       <div className="min-h-screen bg-[#f8fafc] flex items-center justify-center">
         <div className="text-center space-y-2">
@@ -858,14 +894,14 @@ export default function App() {
             E
           </div>
           <div className="text-sm font-medium text-slate-600">
-            Carregando Essence Quali...
+            Conectando ao Essence Quali...
           </div>
         </div>
       </div>
     );
   }
 
-  if (!session) {
+  if (!authContext && !magicSession) {
     return (
       <>
         <LoginScreen
@@ -877,132 +913,236 @@ export default function App() {
     );
   }
 
-  if (!activeProjeto || !activeUnidade || !activeConsultoria) {
+  if (!catalog) {
     return null;
   }
 
   return (
     <>
       <AppShell
-        session={session}
+        authContext={authContext}
         lensMode={lensMode}
         onChangeLens={(m) => {
           setLensMode(m);
-          if (m !== 'executor') setActiveMagicToken(null);
+          if (m !== 'executor') setMagicSession(null);
         }}
         activeView={activeView}
         onChangeView={setActiveView}
-        consultoria={activeConsultoria}
-        unidades={workspace.unidades}
-        projetos={workspace.projetos}
+        consultoria={catalog.consultoria}
+        clientes={catalog.clientes}
+        unidades={catalog.unidades}
+        projetos={catalog.projetos}
+        activeCliente={activeCliente}
         activeUnidade={activeUnidade}
         activeProjeto={activeProjeto}
         onSelectProjeto={(id) => {
           setActiveProjetoId(id);
           setDrawerReqId(null);
+          loadProjetoWorkspace(id);
         }}
         onOpenCommandPalette={() => setCommandPaletteOpen(true)}
-        onOpenNewProjetoModal={() => setNewProjetoOpen(true)}
+        onOpenNewProjetoModal={() => {
+          setNewProjetoUnidadeId(activeUnidade?.id);
+          setNewProjetoOpen(true);
+        }}
         onSignOut={handleSignOut}
         pendingApprovalCount={pendingApprovalCount}
       >
-        {lensMode === 'executor' && (
+        {/* Lens: Modo Zero Atrito (Ponta / Magic Link) */}
+        {lensMode === 'executor' && activeProjeto && (
           <ModoZeroAtritoView
-            activeMagicLink={activeMagicLink}
-            areas={projAreas}
-            requisitos={projRequisitos}
-            evidencias={projEvidencias}
+            activeLinkAcesso={magicSession?.link ?? null}
+            setores={unitSetores}
+            requisitos={projData?.requisitos ?? []}
+            pendencias={projData?.pendencias ?? []}
+            evidencias={projData?.evidencias ?? []}
             onUploadFromField={handleUploadEvidencia}
           />
         )}
 
-        {lensMode === 'avaliador' && (
+        {/* Lens: Modo Avaliador IAC */}
+        {lensMode === 'avaliador' && activeProjeto && (
           <ModoAvaliadorIAC
+            cliente={activeCliente}
             unidade={activeUnidade}
             projeto={activeProjeto}
-            requisitos={projRequisitos}
-            evidencias={projEvidencias}
-            areas={projAreas}
+            requisitos={projData?.requisitos ?? []}
+            evidencias={projData?.evidencias ?? []}
+            setores={unitSetores}
           />
         )}
 
-        {lensMode === 'consultor' && activeView === 'dashboard' && (
-          <DashboardONA
-            projeto={activeProjeto}
-            unidade={activeUnidade}
-            parametros={activeParametros}
-            requisitos={projRequisitos}
-            evidencias={projEvidencias}
-            areas={projAreas}
-            onSaveParametros={handleSaveParametros}
-            onOpenRequisito={(reqId) => setDrawerReqId(reqId)}
-            onNavigateMatrizSecao={(sec) => {
-              setMatrizSecaoFilter(sec);
-              setActiveView('matriz');
+        {/* Lens: Cockpit Consultor */}
+        {lensMode === 'consultor' && activeView === 'clientes' && (
+          <ClientesUnidadesView
+            clientes={catalog.clientes}
+            unidades={catalog.unidades}
+            projetos={catalog.projetos}
+            onCreateCliente={handleCreateCliente}
+            onCreateUnidade={handleCreateUnidade}
+            onSelectProjeto={(projId) => {
+              setActiveProjetoId(projId);
+              setActiveView('dashboard');
+              loadProjetoWorkspace(projId);
             }}
-            onNavigateAprovacoes={() => setActiveView('aprovacoes')}
-          />
-        )}
-
-        {lensMode === 'consultor' && activeView === 'matriz' && (
-          <MatrizDiagnostico
-            requisitos={projRequisitos}
-            areas={projAreas}
-            searchQuery={globalSearch}
-            onSearchChange={setGlobalSearch}
-            initialSecaoFilter={matrizSecaoFilter}
-            onOpenRequisito={(reqId) => setDrawerReqId(reqId)}
-            onQuickChangeSituacao={handleQuickChangeSituacao}
-            onMarcarSubsecaoNA={handleMarcarSubsecaoNA}
-            onEnterAvaliadorMode={() => setLensMode('avaliador')}
-          />
-        )}
-
-        {lensMode === 'consultor' && activeView === 'perfis' && (
-          <PerfisUnidadeView
-            unidade={activeUnidade}
-            projeto={activeProjeto}
-            perfisONA={workspace.perfisONA}
-            requisitos={projRequisitos}
-            areas={projAreas}
-            onSavePerfis={handleSavePerfis}
-            onCreateSetorCustomizado={handleCreateSetorCustomizado}
-            onToggleEscopoRequisito={handleToggleEscopoRequisito}
-          />
-        )}
-
-        {lensMode === 'consultor' && activeView === 'areas' && (
-          <AreasDelegacaoView
-            areas={projAreas}
-            membros={projMembros}
-            requisitos={projRequisitos}
-            evidencias={projEvidencias}
-            magicLinks={projMagicLinks}
-            onCreateArea={handleCreateArea}
-            onUpdateAreaGestor={handleUpdateAreaGestor}
-            onAddMembro={handleAddMembro}
-            onDelegateRequisito={handleDelegateRequisito}
-            onCreateMagicLink={handleCreateMagicLink}
-            onRevokeMagicLink={handleRevokeMagicLink}
-            onTestMagicLink={(token) => {
-              setActiveMagicToken(token);
-              setLensMode('executor');
+            onStartProjetoForUnidade={(uniId) => {
+              setNewProjetoUnidadeId(uniId);
+              setNewProjetoOpen(true);
             }}
           />
         )}
 
-        {lensMode === 'consultor' && activeView === 'aprovacoes' && (
-          <CentralAprovacaoView
-            evidencias={projEvidencias}
-            requisitos={projRequisitos}
-            areas={projAreas}
-            onAvancarEtapa={handleAvancarEtapaEvidencia}
-            onDevolverEvidencia={handleDevolverEvidencia}
+        {lensMode === 'consultor' && activeView === 'frameworks' && (
+          <FrameworksView
+            frameworks={catalog.frameworks}
+            onUpdateParametros={handleUpdateFrameworkParametros}
+            onImportFrameworkCsv={handleImportFrameworkCsv}
+            onLoadFrameworkRequisitos={async (fwId) => {
+              try {
+                return await fetchFrameworkRequisitos(fwId);
+              } catch (err) {
+                showToast(
+                  'error',
+                  'Erro ao buscar framework_requisitos',
+                  formatSupabaseError(err)
+                );
+                return [];
+              }
+            }}
           />
         )}
 
-        {lensMode === 'consultor' && activeView === 'log' && (
-          <LogImutavelView logs={projLogs} areas={projAreas} />
+        {lensMode === 'consultor' &&
+          activeView !== 'clientes' &&
+          activeView !== 'frameworks' &&
+          !activeProjeto && (
+            <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center shadow-sm max-w-xl mx-auto mt-10 space-y-4">
+              <div className="w-12 h-12 rounded-xl bg-[#182332] text-[#c7a23a] flex items-center justify-center mx-auto">
+                <FolderPlus className="w-6 h-6" />
+              </div>
+              <h2 className="text-lg font-semibold text-slate-900">
+                Nenhum projeto selecionado nesta consultoria
+              </h2>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Cadastre um Cliente/Unidade ou clique em &quot;Novo Projeto&quot; para clonar os requisitos do framework diretamente para o projeto.
+              </p>
+              <div className="flex items-center justify-center gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveView('clientes')}
+                  className="px-4 py-2 rounded-lg border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  Clientes & Unidades
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNewProjetoOpen(true)}
+                  className="px-4 py-2 rounded-lg bg-[#c7a23a] hover:bg-[#b08d2b] text-[#182332] text-xs font-semibold"
+                >
+                  Criar Primeiro Projeto
+                </button>
+              </div>
+            </div>
+          )}
+
+        {lensMode === 'consultor' &&
+          activeProjeto &&
+          loadingProjeto &&
+          activeView !== 'clientes' &&
+          activeView !== 'frameworks' && (
+            <div className="py-16 text-center text-xs text-slate-500">
+              Carregando requisitos, pendências e evidências do Supabase...
+            </div>
+          )}
+
+        {lensMode === 'consultor' && activeProjeto && !loadingProjeto && projData && (
+          <>
+            {activeView === 'dashboard' && (
+              <DashboardONA
+                cliente={activeCliente}
+                unidade={activeUnidade}
+                projeto={activeProjeto}
+                framework={activeFramework}
+                requisitos={projData.requisitos}
+                pendencias={projData.pendencias}
+                evidencias={projData.evidencias}
+                setores={unitSetores}
+                vwNivel={projData.vwProntidaoNivel}
+                vwSecao={projData.vwProntidaoSecao}
+                onSaveParametros={async (next) => {
+                  if (activeFramework) {
+                    await handleUpdateFrameworkParametros(activeFramework.id, next);
+                  }
+                }}
+                onOpenRequisito={(reqId) => setDrawerReqId(reqId)}
+                onNavigateMatrizSecao={(sec) => {
+                  setMatrizSecaoFilter(sec);
+                  setActiveView('matriz');
+                }}
+                onNavigateAprovacoes={() => setActiveView('aprovacoes')}
+              />
+            )}
+
+            {activeView === 'matriz' && (
+              <MatrizDiagnostico
+                requisitos={projData.requisitos}
+                setores={unitSetores}
+                pendencias={projData.pendencias}
+                searchQuery={globalSearch}
+                onSearchChange={setGlobalSearch}
+                initialSecaoFilter={matrizSecaoFilter}
+                onOpenRequisito={(reqId) => setDrawerReqId(reqId)}
+                onQuickChangeSituacao={handleQuickChangeSituacao}
+                onMarcarSecaoNA={handleMarcarSecaoNA}
+                onEnterAvaliadorMode={() => setLensMode('avaliador')}
+              />
+            )}
+
+            {activeView === 'perfis' && activeUnidade && (
+              <PerfisUnidadeView
+                cliente={activeCliente}
+                unidade={activeUnidade}
+                perfis={catalog.perfis}
+                unidadePerfis={catalog.unidadePerfis}
+                setores={unitSetores}
+                requisitos={projData.requisitos}
+                onSavePerfis={handleSavePerfis}
+                onCreateSetor={handleCreateSetor}
+              />
+            )}
+
+            {activeView === 'areas' && activeUnidade && (
+              <AreasDelegacaoView
+                unidadeId={activeUnidade.id}
+                setores={unitSetores}
+                membros={catalog.membros}
+                requisitos={projData.requisitos}
+                pendencias={projData.pendencias}
+                evidencias={projData.evidencias}
+                linksAcesso={projData.linksAcesso}
+                onCreateSetor={handleCreateSetor}
+                onUpdateSetorResponsavel={handleUpdateSetorResponsavel}
+                onAddMembro={handleAddMembro}
+                onDelegateRequisito={handleDelegateRequisito}
+                onCreateLinkAcesso={handleCreateLinkAcesso}
+                onRevokeLinkAcesso={handleRevokeLinkAcesso}
+                onTestMagicLink={handleEnterMagicToken}
+              />
+            )}
+
+            {activeView === 'aprovacoes' && (
+              <CentralAprovacaoView
+                evidencias={projData.evidencias}
+                requisitos={projData.requisitos}
+                setores={unitSetores}
+                onRevisarEvidencia={handleRevisarEvidencia}
+              />
+            )}
+
+            {activeView === 'log' && (
+              <LogImutavelView logs={projData.auditLogs} />
+            )}
+          </>
         )}
       </AppShell>
 
@@ -1010,34 +1150,41 @@ export default function App() {
       <CommandPalette
         open={commandPaletteOpen}
         onClose={() => setCommandPaletteOpen(false)}
-        requisitos={projRequisitos}
-        areas={projAreas}
-        perfisONA={workspace.perfisONA}
+        requisitos={projData?.requisitos ?? []}
+        setores={unitSetores}
+        perfis={catalog.perfis}
+        clientes={catalog.clientes}
+        unidades={catalog.unidades}
+        frameworks={catalog.frameworks}
         onSelectRequisito={(reqId) => setDrawerReqId(reqId)}
         onNavigateView={(view) => setActiveView(view)}
         onChangeLens={(m) => setLensMode(m)}
         onOpenNewProjeto={() => setNewProjetoOpen(true)}
       />
 
-      {/* Slide-over Drawer for Requirement Evaluation, 5W2H & Evidence Upload */}
+      {/* Slide-over Drawer */}
       <RequisitoDrawer
         requisito={drawerRequisito}
-        areas={projAreas}
-        membros={projMembros}
-        evidencias={projEvidencias}
+        setores={unitSetores}
+        pendencias={projData?.pendencias ?? []}
+        evidencias={projData?.evidencias ?? []}
         onClose={() => setDrawerReqId(null)}
-        onUpdateRequisito={handleUpdateRequisito}
+        onSaveRequisito={handleSaveRequisito}
+        onCreatePendencia={handleCreatePendencia}
+        onUpdatePendenciaStatus={handleUpdatePendenciaStatus}
         onUploadEvidencia={handleUploadEvidencia}
       />
 
-      {/* Modal: Direct Project Creation (no RPC) */}
+      {/* Modal: Novo Projeto + Clone 780 Requisitos */}
       <NovoProjetoModal
         open={newProjetoOpen}
         onClose={() => setNewProjetoOpen(false)}
-        consultoria={activeConsultoria}
-        unidades={workspace.unidades}
-        frameworks={workspace.frameworks}
-        perfisONA={workspace.perfisONA}
+        consultoria={catalog.consultoria}
+        clientes={catalog.clientes}
+        unidades={catalog.unidades}
+        frameworks={catalog.frameworks}
+        perfis={catalog.perfis}
+        initialUnidadeId={newProjetoUnidadeId}
         onCreateProjeto={handleCreateProjeto}
       />
 

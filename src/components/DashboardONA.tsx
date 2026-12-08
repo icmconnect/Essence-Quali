@@ -9,12 +9,17 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
-  Area,
+  Cliente,
   Evidencia,
+  Framework,
   FrameworkParametros,
+  Pendencia,
   Projeto,
-  ProjetoRequisito,
+  Requisito,
+  Setor,
   Unidade,
+  VwProntidaoNivel,
+  VwProntidaoSecao,
 } from '../types/quali';
 import {
   computeGargalos,
@@ -22,6 +27,7 @@ import {
   computeSecaoMetrics,
   formatDateBR,
   getSituacaoMeta,
+  normalizeParametros,
 } from '../utils/onaMetrics';
 import { IacEvolutionChart, SecaoRadarChart } from './charts/OnaAnalyticsCharts';
 import { Modal } from './ui/ModalAndDrawer';
@@ -33,15 +39,19 @@ import {
 } from './ui/MotionPrimitives';
 
 interface DashboardONAProps {
+  cliente: Cliente | null;
+  unidade: Unidade | null;
   projeto: Projeto;
-  unidade: Unidade;
-  parametros: FrameworkParametros;
-  requisitos: ProjetoRequisito[];
+  framework: Framework | null;
+  requisitos: Requisito[];
+  pendencias: Pendencia[];
   evidencias: Evidencia[];
-  areas: Area[];
-  onSaveParametros: (next: FrameworkParametros) => void;
+  setores: Setor[];
+  vwNivel: VwProntidaoNivel[];
+  vwSecao: VwProntidaoSecao[];
+  onSaveParametros: (next: FrameworkParametros) => Promise<void>;
   onOpenRequisito: (reqId: string) => void;
-  onNavigateMatrizSecao: (secaoCodigo: string) => void;
+  onNavigateMatrizSecao: (secaoLabel: string) => void;
   onNavigateAprovacoes: () => void;
 }
 
@@ -65,33 +75,56 @@ const itemVariants = {
 };
 
 export const DashboardONA: React.FC<DashboardONAProps> = ({
-  projeto,
+  cliente,
   unidade,
-  parametros,
+  projeto,
+  framework,
   requisitos,
+  pendencias,
   evidencias,
-  areas,
+  setores,
+  vwNivel,
+  vwSecao,
   onSaveParametros,
   onOpenRequisito,
   onNavigateMatrizSecao,
   onNavigateAprovacoes,
 }) => {
+  const parametros = normalizeParametros(framework?.parametros);
   const [paramModalOpen, setParamModalOpen] = useState(false);
   const [draftParams, setDraftParams] = useState<FrameworkParametros>(parametros);
+  const [savingParams, setSavingParams] = useState(false);
 
-  const nivelMetrics = computeNivelMetrics(requisitos, parametros);
-  const secaoMetrics = computeSecaoMetrics(requisitos);
-  const gargalos = computeGargalos(requisitos, evidencias);
+  const nivelMetrics = computeNivelMetrics(requisitos, parametros, vwNivel);
+  const secaoMetrics = computeSecaoMetrics(requisitos, vwSecao);
+  const gargalos = computeGargalos(pendencias, evidencias);
 
   const targetMetric =
     nivelMetrics.find((n) => n.nivel === projeto.nivel_alvo) ?? nivelMetrics[2];
 
+  const todayStr = new Date().toISOString().slice(0, 10);
+
   const corePendentes = requisitos
-    .filter((r) => r.is_core && r.situacao !== 'atende' && r.situacao !== 'nao_aplicavel')
+    .filter((r) => r.aplicavel && r.core && r.situacao !== 'atende')
+    .map((r) => {
+      const reqPends = pendencias.filter(
+        (p) =>
+          p.requisito_id === r.id &&
+          p.status !== 'concluida' &&
+          p.status !== 'cancelada'
+      );
+      const nextPrazo =
+        reqPends
+          .map((p) => p.prazo)
+          .filter((d): d is string => Boolean(d))
+          .sort()[0] ?? null;
+      const atrasado = Boolean(nextPrazo && nextPrazo < todayStr);
+      return { req: r, nextPrazo, atrasado, openPendCount: reqPends.length };
+    })
     .sort((a, b) => {
       if (a.atrasado && !b.atrasado) return -1;
       if (!a.atrasado && b.atrasado) return 1;
-      return a.nivel - b.nivel;
+      return a.req.nivel - b.req.nivel;
     });
 
   const openParamModal = () => {
@@ -99,10 +132,15 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
     setParamModalOpen(true);
   };
 
-  const handleSaveParams = (e: React.FormEvent) => {
+  const handleSaveParams = async (e: React.FormEvent) => {
     e.preventDefault();
-    onSaveParametros(draftParams);
-    setParamModalOpen(false);
+    setSavingParams(true);
+    try {
+      await onSaveParametros(draftParams);
+      setParamModalOpen(false);
+    } finally {
+      setSavingParams(false);
+    }
   };
 
   return (
@@ -115,15 +153,23 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
         className="flex flex-col sm:flex-row sm:items-end justify-between gap-4"
       >
         <div>
-          <div className="flex items-center gap-2 text-xs text-slate-500">
-            <span>{unidade.cliente_nome}</span>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <span>{cliente?.nome ?? 'Cliente'}</span>
             <span aria-hidden="true">·</span>
-            <span>{unidade.nome}</span>
+            <span>{unidade?.nome ?? 'Unidade'}</span>
             <span aria-hidden="true">·</span>
-            <span>Visita IAC em {formatDateBR(projeto.data_visita_iac)}</span>
+            <span>
+              {framework ? `${framework.nome} (${framework.versao})` : 'Framework'}
+            </span>
+            {projeto.data_alvo && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>Data alvo: {formatDateBR(projeto.data_alvo)}</span>
+              </>
+            )}
           </div>
           <h1 className="text-2xl font-semibold text-slate-900 tracking-tight mt-1 [text-wrap:balance]">
-            Prontidão Executiva ONA 2026–2029
+            {projeto.titulo} — Prontidão ONA
           </h1>
         </div>
 
@@ -133,7 +179,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
           className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 transition-all hover:shadow-sm whitespace-nowrap shrink-0 self-start sm:self-auto"
         >
           <SlidersHorizontal className="w-3.5 h-3.5 text-[#c7a23a]" />
-          Parâmetros de Corte ONA
+          Parâmetros de Corte ({framework?.nome ?? 'ONA'})
         </button>
       </motion.div>
 
@@ -180,7 +226,9 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
 
                 <div className="flex-1 min-w-0 space-y-2 text-right">
                   <div>
-                    <div className="text-[11px] text-slate-500">Geral (Corte {m.corteTotal}%)</div>
+                    <div className="text-[11px] text-slate-500">
+                      Geral (Corte {m.corteTotal}%)
+                    </div>
                     <div className="text-sm font-semibold font-mono tabular-nums text-slate-900">
                       {m.totalAtende}/{m.totalAtivos} itens
                     </div>
@@ -220,9 +268,9 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
 
             <div className="mt-4 space-y-3">
               <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-600">Requisitos atrasados</span>
+                <span className="text-slate-600">Pendências atrasadas</span>
                 <AnimatedCounter
-                  value={gargalos.atrasados}
+                  value={gargalos.atrasadas}
                   suffix=""
                   className="text-base font-bold text-[#b91c1c]"
                 />
@@ -248,7 +296,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
 
           <div className="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
             <span className="text-[11px] text-slate-500 tabular-nums">
-              {gargalos.aguardandoGestor} gestor · {gargalos.aguardandoConsultor} consultor
+              {gargalos.aguardandoPendente} pend. · {gargalos.aguardandoRevisao} em revisão
             </span>
             <button
               type="button"
@@ -275,7 +323,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
             currentTotalPct={targetMetric.pctTotal}
             currentCorePct={targetMetric.pctCore}
             targetPct={targetMetric.corteTotal}
-            visitLabel={formatDateBR(projeto.data_visita_iac)}
+            visitLabel={formatDateBR(projeto.data_alvo)}
           />
         </div>
         <div className="lg:col-span-5">
@@ -283,13 +331,13 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
         </div>
       </motion.section>
 
-      {/* Progresso por Seção ONA (1 a 4) */}
+      {/* Progresso por Seção */}
       <section aria-label="Progresso por Seção ONA">
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h2 className="text-base font-semibold text-slate-900">Progresso por Seção ONA</h2>
+            <h2 className="text-base font-semibold text-slate-900">Progresso por Seção</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Comparativo de conformidade e itens CORE pendentes entre as 4 seções do Manual OPSS
+              Comparativo de conformidade e itens CORE pendentes por seção do projeto
             </p>
           </div>
         </div>
@@ -302,10 +350,10 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
         >
           {secaoMetrics.map((sec) => (
             <motion.button
-              key={sec.codigo}
+              key={sec.secao}
               variants={itemVariants}
               type="button"
-              onClick={() => onNavigateMatrizSecao(sec.codigo)}
+              onClick={() => onNavigateMatrizSecao(sec.secao)}
               className="text-left bg-white border border-slate-200 hover:border-[#c7a23a]/60 rounded-xl p-5 shadow-sm hover:-translate-y-1 hover:shadow-xl transition-all duration-200 group"
             >
               <div className="flex items-start justify-between gap-2">
@@ -338,7 +386,9 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
                 <span>Parcial/Não atende: {sec.parcial + sec.naoAtende}</span>
                 <span
                   className={
-                    sec.corePendentes > 0 ? 'text-[#b91c1c] font-semibold' : 'text-[#047857] font-medium'
+                    sec.corePendentes > 0
+                      ? 'text-[#b91c1c] font-semibold'
+                      : 'text-[#047857] font-medium'
                   }
                 >
                   {sec.corePendentes > 0 ? `${sec.corePendentes} CORE` : 'CORE OK'}
@@ -349,7 +399,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
         </motion.div>
       </section>
 
-      {/* Radar de Requisitos CORE Pendentes with subtle Gold perimeter border */}
+      {/* Radar de Requisitos CORE Pendentes */}
       <motion.section
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
@@ -363,7 +413,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
               Radar de Requisitos CORE Pendentes
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Itens eliminatórios obrigatórios para homologação ONA · {unidade.nome}
+              Itens eliminatórios obrigatórios para homologação · {unidade?.nome ?? 'Unidade'}
             </p>
           </div>
           <span className="text-xs font-mono tabular-nums font-semibold text-[#8f6f17]">
@@ -388,16 +438,16 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
                 <tr className="border-b border-slate-200 bg-slate-50/70 text-xs font-medium text-slate-500">
                   <th className="py-3 px-6">Código</th>
                   <th className="py-3 px-4">Requisito (Linguagem Humana)</th>
-                  <th className="py-3 px-4">Área / Escopo</th>
+                  <th className="py-3 px-4">Setor</th>
                   <th className="py-3 px-4">Situação</th>
-                  <th className="py-3 px-4">Prazo</th>
+                  <th className="py-3 px-4">Prazo (Pendência)</th>
                   <th className="py-3 px-6 text-right">Ação</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
-                {corePendentes.map((req) => {
-                  const area = areas.find((a) => a.id === req.area_id);
-                  const sit = getSituacaoMeta(req.situacao);
+                {corePendentes.slice(0, 40).map(({ req, nextPrazo, atrasado, openPendCount }) => {
+                  const setor = setores.find((s) => s.id === req.setor_id);
+                  const sit = getSituacaoMeta(req.situacao, req.aplicavel);
                   return (
                     <tr key={req.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3.5 px-6 font-mono tabular-nums font-semibold text-slate-900 whitespace-nowrap">
@@ -407,32 +457,34 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
                         <div className="font-medium text-slate-900 leading-snug">
                           {req.titulo_humano}
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">
-                          Seção {req.secao_codigo} · {req.subsecao_nome}
+                        <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                          {req.secao}
                         </div>
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <div className="text-slate-700 font-medium">
-                          {area ? area.nome : 'Sem área vinculada'}
+                          {setor ? setor.nome : 'Sem setor vinculado'}
                         </div>
-                        <div className="text-[11px] text-slate-500">
-                          {req.escopo === 'rede' ? 'Herdado da Rede' : 'Execução Local'}
-                        </div>
+                        {openPendCount > 0 && (
+                          <div className="text-[11px] text-[#b45309]">
+                            {openPendCount} {openPendCount === 1 ? 'pendência aberta' : 'pendências abertas'}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 whitespace-nowrap">
                         <span className={`font-medium ${sit.textClass}`}>{sit.label}</span>
                       </td>
                       <td className="py-3.5 px-4 font-mono tabular-nums whitespace-nowrap">
-                        {req.prazo ? (
+                        {nextPrazo ? (
                           <span
                             className={
-                              req.atrasado
+                              atrasado
                                 ? 'text-[#b91c1c] font-semibold inline-flex items-center gap-1'
                                 : 'text-slate-600'
                             }
                           >
-                            {req.atrasado && <AlertTriangle className="w-3.5 h-3.5" />}
-                            {formatDateBR(req.prazo)}
+                            {atrasado && <AlertTriangle className="w-3.5 h-3.5" />}
+                            {formatDateBR(nextPrazo)}
                           </span>
                         ) : (
                           <span className="text-slate-400">—</span>
@@ -444,7 +496,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
                           onClick={() => onOpenRequisito(req.id)}
                           className="px-3 py-1.5 rounded-lg bg-[#182332] hover:bg-[#223044] text-white text-xs font-medium transition-colors"
                         >
-                          Delegar / Resolver
+                          Avaliar / Resolver
                         </button>
                       </td>
                     </tr>
@@ -460,8 +512,8 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
       <Modal
         open={paramModalOpen}
         onClose={() => setParamModalOpen(false)}
-        title="Parâmetros de Corte ONA (frameworks.parametros)"
-        subtitle="Percentuais dinâmicos aplicados aos cálculos de prontidão de Nível 1, 2 e 3"
+        title="Parâmetros de Corte (frameworks.parametros)"
+        subtitle="Percentuais dinâmicos gravados no Supabase e aplicados aos cálculos de Nível 1, 2 e 3"
         maxWidthClass="max-w-lg"
         footer={
           <>
@@ -475,9 +527,10 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
             <button
               type="submit"
               form="form-parametros-ona"
-              className="px-4 py-2 rounded-lg bg-[#c7a23a] hover:bg-[#b08d2b] text-[#182332] text-xs font-semibold"
+              disabled={savingParams}
+              className="px-4 py-2 rounded-lg bg-[#c7a23a] hover:bg-[#b08d2b] text-[#182332] text-xs font-semibold disabled:opacity-50"
             >
-              Salvar Parâmetros
+              {savingParams ? 'Salvando...' : 'Salvar Parâmetros'}
             </button>
           </>
         }
@@ -509,7 +562,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
                     type="number"
                     min={0}
                     max={100}
-                    value={draftParams[row.totalKey]}
+                    value={Number(draftParams[row.totalKey] ?? 80)}
                     onChange={(e) =>
                       setDraftParams((p) => ({
                         ...p,
@@ -525,7 +578,7 @@ export const DashboardONA: React.FC<DashboardONAProps> = ({
                     type="number"
                     min={0}
                     max={100}
-                    value={draftParams[row.coreKey]}
+                    value={Number(draftParams[row.coreKey] ?? 100)}
                     onChange={(e) =>
                       setDraftParams((p) => ({
                         ...p,

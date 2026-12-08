@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowRight,
+  BookOpenCheck,
+  Building,
   ClipboardList,
   Eye,
   LayoutDashboard,
@@ -11,20 +13,26 @@ import {
   Users,
 } from 'lucide-react';
 import type {
-  Area,
+  Cliente,
+  Framework,
   LensMode,
   NavView,
-  PerfilONA,
-  ProjetoRequisito,
+  Perfil,
+  Requisito,
+  Setor,
+  Unidade,
 } from '../types/quali';
 import { getSituacaoMeta } from '../utils/onaMetrics';
 
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
-  requisitos: ProjetoRequisito[];
-  areas: Area[];
-  perfisONA: PerfilONA[];
+  requisitos: Requisito[];
+  setores: Setor[];
+  perfis: Perfil[];
+  clientes: Cliente[];
+  unidades: Unidade[];
+  frameworks: Framework[];
   onSelectRequisito: (reqId: string) => void;
   onNavigateView: (view: NavView) => void;
   onChangeLens: (lens: LensMode) => void;
@@ -33,7 +41,7 @@ interface CommandPaletteProps {
 
 interface CommandItem {
   id: string;
-  group: 'Ações Rápidas' | 'Requisitos ONA' | 'Áreas & Setores' | 'Perfis ONA 2026–2029';
+  group: string;
   title: string;
   subtitle: string;
   meta?: string;
@@ -45,8 +53,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   onClose,
   requisitos,
-  areas,
-  perfisONA,
+  setores,
+  perfis,
+  clientes,
+  unidades,
+  frameworks,
   onSelectRequisito,
   onNavigateView,
   onChangeLens,
@@ -83,7 +94,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-matriz',
         group: 'Ações Rápidas',
         title: 'Abrir Matriz de Diagnóstico & Kanban',
-        subtitle: 'Lista hierárquica, Kanban interativo e filtros',
+        subtitle: 'Todos os requisitos do projeto selecionado',
         icon: ClipboardList,
         onExecute: () => {
           onChangeLens('consultor');
@@ -91,10 +102,32 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         },
       },
       {
+        id: 'act-clientes',
+        group: 'Ações Rápidas',
+        title: 'Gerenciar Clientes & Unidades',
+        subtitle: 'Cadastrar clientes e unidades hospitalares',
+        icon: Building,
+        onExecute: () => {
+          onChangeLens('consultor');
+          onNavigateView('clientes');
+        },
+      },
+      {
+        id: 'act-frameworks',
+        group: 'Ações Rápidas',
+        title: 'Frameworks & Normas (Importar CSV)',
+        subtitle: 'Motor multi-consultoria e parâmetros de corte',
+        icon: BookOpenCheck,
+        onExecute: () => {
+          onChangeLens('consultor');
+          onNavigateView('frameworks');
+        },
+      },
+      {
         id: 'act-iac',
         group: 'Ações Rápidas',
         title: 'Ativar Modo Avaliador (Dia da Visita IAC)',
-        subtitle: 'Exibir somente evidências homologadas',
+        subtitle: 'Exibir somente evidências aprovadas',
         icon: Eye,
         onExecute: () => onChangeLens('avaliador'),
       },
@@ -109,21 +142,21 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       {
         id: 'act-newproj',
         group: 'Ações Rápidas',
-        title: 'Criar Novo Projeto ONA',
-        subtitle: 'Clonagem direta em projeto_requisitos',
+        title: 'Criar Novo Projeto + Clonar Requisitos',
+        subtitle: 'Clonagem direta de framework_requisitos em requisitos',
         icon: SlidersHorizontal,
         onExecute: () => onOpenNewProjeto(),
       },
     ];
 
     const reqItems: CommandItem[] = requisitos.map((r) => {
-      const sit = getSituacaoMeta(r.situacao);
+      const sit = getSituacaoMeta(r.situacao, r.aplicavel);
       return {
         id: `req-${r.id}`,
-        group: 'Requisitos ONA',
+        group: 'Requisitos do Projeto',
         title: `${r.codigo} · ${r.titulo_humano}`,
-        subtitle: `Seção ${r.secao_codigo} · ${r.subsecao_nome}`,
-        meta: `N${r.nivel}${r.is_core ? ' · CORE' : ''} · ${sit.label}`,
+        subtitle: `${r.secao}`,
+        meta: `N${r.nivel}${r.core ? ' · CORE' : ''} · ${sit.label}`,
         icon: ClipboardList,
         onExecute: () => {
           onChangeLens('consultor');
@@ -132,12 +165,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       };
     });
 
-    const areaItems: CommandItem[] = areas.map((a) => ({
-      id: `area-${a.id}`,
-      group: 'Áreas & Setores',
-      title: a.nome,
-      subtitle: a.gestor_nome ? `Gestor: ${a.gestor_nome}` : 'Gestor pendente de vínculo',
-      meta: a.escopo_padrao === 'rede' ? 'Rede' : 'Unidade',
+    const setorItems: CommandItem[] = setores.map((s) => ({
+      id: `setor-${s.id}`,
+      group: 'Setores',
+      title: s.nome,
+      subtitle: s.responsavel_nome
+        ? `Responsável: ${s.responsavel_nome}`
+        : 'Responsável pendente',
       icon: Users,
       onExecute: () => {
         onChangeLens('consultor');
@@ -145,11 +179,48 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     }));
 
-    const perfilItems: CommandItem[] = perfisONA.map((p) => ({
+    const cliItems: CommandItem[] = [
+      ...clientes.map((c) => ({
+        id: `cli-${c.id}`,
+        group: 'Clientes',
+        title: c.nome,
+        subtitle: 'Cliente cadastrado',
+        icon: Building,
+        onExecute: () => {
+          onChangeLens('consultor');
+          onNavigateView('clientes');
+        },
+      })),
+      ...unidades.map((u) => ({
+        id: `uni-${u.id}`,
+        group: 'Unidades',
+        title: u.nome,
+        subtitle: u.cidade_uf,
+        icon: Building,
+        onExecute: () => {
+          onChangeLens('consultor');
+          onNavigateView('clientes');
+        },
+      })),
+    ];
+
+    const fwItems: CommandItem[] = frameworks.map((f) => ({
+      id: `fw-${f.id}`,
+      group: 'Frameworks',
+      title: `${f.nome} (${f.versao})`,
+      subtitle: f.ativo ? 'Ativo' : 'Inativo',
+      icon: BookOpenCheck,
+      onExecute: () => {
+        onChangeLens('consultor');
+        onNavigateView('frameworks');
+      },
+    }));
+
+    const perfilItems: CommandItem[] = perfis.map((p) => ({
       id: `perf-${p.id}`,
-      group: 'Perfis ONA 2026–2029',
+      group: 'Perfis ONA',
       title: `${p.codigo} · ${p.nome}`,
-      subtitle: p.categoria,
+      subtitle: p.descricao ?? 'Perfil assistencial',
       icon: SlidersHorizontal,
       onExecute: () => {
         onChangeLens('consultor');
@@ -157,21 +228,31 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     }));
 
-    const all = [...quickActions, ...reqItems, ...areaItems, ...perfilItems];
+    const all = [
+      ...quickActions,
+      ...reqItems,
+      ...setorItems,
+      ...cliItems,
+      ...fwItems,
+      ...perfilItems,
+    ];
     if (!q) {
-      return [...quickActions, ...reqItems.slice(0, 5), ...areaItems.slice(0, 3)];
+      return [...quickActions, ...reqItems.slice(0, 5), ...setorItems.slice(0, 3)];
     }
     return all
       .filter((item) => {
         const hay = `${item.title} ${item.subtitle} ${item.meta ?? ''}`.toLowerCase();
         return hay.includes(q);
       })
-      .slice(0, 14);
+      .slice(0, 16);
   }, [
     query,
     requisitos,
-    areas,
-    perfisONA,
+    setores,
+    perfis,
+    clientes,
+    unidades,
+    frameworks,
     onSelectRequisito,
     onNavigateView,
     onChangeLens,
@@ -226,7 +307,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             className="w-full max-w-2xl bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Spotlight Input */}
             <div className="flex items-center gap-3 px-5 py-4 border-b border-slate-200">
               <Search className="w-4 h-4 text-[#c7a23a] shrink-0" />
               <input
@@ -234,7 +314,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Buscar requisitos ONA, áreas, perfis OPSS ou ações rápidas..."
+                placeholder="Buscar requisitos, setores, clientes, frameworks ou perfis ONA..."
                 className="flex-1 text-sm text-slate-900 placeholder:text-slate-400 bg-transparent focus:outline-none"
               />
               <kbd className="px-2 py-0.5 text-[11px] font-mono text-slate-500 bg-slate-100 border border-slate-200 rounded">
@@ -242,7 +322,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               </kbd>
             </div>
 
-            {/* Results */}
             <div className="max-h-[55vh] overflow-y-auto p-2 divide-y divide-slate-100">
               {items.length === 0 ? (
                 <div className="py-10 text-center text-xs text-slate-500">

@@ -2,8 +2,11 @@ import type {
   Evidencia,
   FrameworkParametros,
   OnaNivel,
-  ProjetoRequisito,
+  Pendencia,
+  Requisito,
   SituacaoRequisito,
+  VwProntidaoNivel,
+  VwProntidaoSecao,
 } from '../types/quali';
 
 export interface NivelMetric {
@@ -22,22 +25,44 @@ export interface NivelMetric {
 }
 
 export interface SecaoMetric {
+  secao: string;
   codigo: string;
   nome: string;
   totalAtivos: number;
   atende: number;
   parcial: number;
   naoAtende: number;
-  pendente: number;
+  naoAvaliado: number;
   naoAplicavel: number;
   corePendentes: number;
   pctConforme: number;
 }
 
+export function normalizeParametros(raw?: FrameworkParametros | null): {
+  corte_n1_total: number;
+  corte_n1_core: number;
+  corte_n2_total: number;
+  corte_n2_core: number;
+  corte_n3_total: number;
+  corte_n3_core: number;
+} {
+  return {
+    corte_n1_total: Number(raw?.corte_n1_total ?? 80),
+    corte_n1_core: Number(raw?.corte_n1_core ?? 100),
+    corte_n2_total: Number(raw?.corte_n2_total ?? 80),
+    corte_n2_core: Number(raw?.corte_n2_core ?? 100),
+    corte_n3_total: Number(raw?.corte_n3_total ?? 90),
+    corte_n3_core: Number(raw?.corte_n3_core ?? 100),
+  };
+}
+
 export function computeNivelMetrics(
-  requisitos: ProjetoRequisito[],
-  parametros: FrameworkParametros
+  requisitos: Requisito[],
+  rawParametros: FrameworkParametros | null | undefined,
+  vwNivel: VwProntidaoNivel[] = []
 ): NivelMetric[] {
+  const parametros = normalizeParametros(rawParametros);
+
   const configs: Array<{
     nivel: OnaNivel;
     label: string;
@@ -69,62 +94,132 @@ export function computeNivelMetrics(
   ];
 
   return configs.map((cfg) => {
-    // Cumulative ONA eligibility: Level 2 includes N1+N2, Level 3 includes N1+N2+N3
-    const ativos = requisitos.filter(
-      (r) => r.nivel <= cfg.nivel && r.situacao !== 'nao_aplicavel'
-    );
+    const viewRow = vwNivel.find((v) => Number(v.nivel) === cfg.nivel);
+    const ativos = requisitos.filter((r) => r.aplicavel && r.nivel <= cfg.nivel);
     const atende = ativos.filter((r) => r.situacao === 'atende');
-    const coreAtivos = ativos.filter((r) => r.is_core);
+    const coreAtivos = ativos.filter((r) => r.core);
     const coreAtende = coreAtivos.filter((r) => r.situacao === 'atende');
 
-    const pctTotal = ativos.length > 0 ? Math.round((atende.length / ativos.length) * 100) : 0;
+    const totalAtivos =
+      typeof viewRow?.total_ativos === 'number'
+        ? viewRow.total_ativos
+        : typeof viewRow?.total === 'number'
+        ? viewRow.total
+        : ativos.length;
+
+    const totalAtende =
+      typeof viewRow?.atende === 'number' ? viewRow.atende : atende.length;
+
+    const coreAtivosCount =
+      typeof viewRow?.core_ativos === 'number'
+        ? viewRow.core_ativos
+        : typeof viewRow?.core_total === 'number'
+        ? viewRow.core_total
+        : coreAtivos.length;
+
+    const coreAtendeCount =
+      typeof viewRow?.core_atende === 'number' ? viewRow.core_atende : coreAtende.length;
+
+    const pctTotal =
+      typeof viewRow?.pct_total === 'number'
+        ? Math.round(viewRow.pct_total)
+        : totalAtivos > 0
+        ? Math.round((totalAtende / totalAtivos) * 100)
+        : 0;
+
     const pctCore =
-      coreAtivos.length > 0 ? Math.round((coreAtende.length / coreAtivos.length) * 100) : 100;
+      typeof viewRow?.pct_core === 'number'
+        ? Math.round(viewRow.pct_core)
+        : coreAtivosCount > 0
+        ? Math.round((coreAtendeCount / coreAtivosCount) * 100)
+        : 100;
 
     return {
       nivel: cfg.nivel,
       label: cfg.label,
       pilar: cfg.pilar,
-      totalAtivos: ativos.length,
-      totalAtende: atende.length,
+      totalAtivos,
+      totalAtende,
       pctTotal,
       corteTotal: cfg.corteTotal,
-      coreAtivos: coreAtivos.length,
-      coreAtende: coreAtende.length,
+      coreAtivos: coreAtivosCount,
+      coreAtende: coreAtendeCount,
       pctCore,
       corteCore: cfg.corteCore,
-      atingiuCorte: pctTotal >= cfg.corteTotal && pctCore >= cfg.corteCore,
+      atingiuCorte:
+        totalAtivos > 0 && pctTotal >= cfg.corteTotal && pctCore >= cfg.corteCore,
     };
   });
 }
 
-export function computeSecaoMetrics(requisitos: ProjetoRequisito[]): SecaoMetric[] {
-  const secoesBase = [
-    { codigo: '1', nome: 'Gestão Organizacional' },
-    { codigo: '2', nome: 'Atenção ao Paciente' },
-    { codigo: '3', nome: 'Diagnóstico e Terapêutica' },
-    { codigo: '4', nome: 'Gestão de Apoio' },
-  ];
+export function extractSecaoCodigo(secao: string): string {
+  const m = secao.trim().match(/^(\d+)/);
+  return m ? m[1] : secao;
+}
 
-  return secoesBase.map((sec) => {
-    const items = requisitos.filter((r) => r.secao_codigo === sec.codigo);
-    const naoAplicavel = items.filter((r) => r.situacao === 'nao_aplicavel').length;
-    const ativos = items.filter((r) => r.situacao !== 'nao_aplicavel');
-    const atende = ativos.filter((r) => r.situacao === 'atende').length;
-    const parcial = ativos.filter((r) => r.situacao === 'parcial').length;
-    const naoAtende = ativos.filter((r) => r.situacao === 'nao_atende').length;
-    const pendente = ativos.filter((r) => r.situacao === 'pendente').length;
-    const corePendentes = ativos.filter((r) => r.is_core && r.situacao !== 'atende').length;
-    const pctConforme = ativos.length > 0 ? Math.round((atende / ativos.length) * 100) : 0;
+export function computeSecaoMetrics(
+  requisitos: Requisito[],
+  vwSecao: VwProntidaoSecao[] = []
+): SecaoMetric[] {
+  const distinctSecoes = Array.from(new Set(requisitos.map((r) => r.secao))).filter(Boolean);
+  const secoesList =
+    distinctSecoes.length > 0
+      ? distinctSecoes.sort((a, b) => a.localeCompare(b, 'pt-BR', { numeric: true }))
+      : [
+          '1. Gestão Organizacional',
+          '2. Atenção ao Paciente',
+          '3. Diagnóstico e Terapêutica',
+          '4. Gestão de Apoio',
+        ];
+
+  return secoesList.map((secaoLabel) => {
+    const viewRow = vwSecao.find((v) => v.secao === secaoLabel);
+    const items = requisitos.filter((r) => r.secao === secaoLabel);
+    const naoAplicavel = items.filter((r) => !r.aplicavel).length;
+    const ativos = items.filter((r) => r.aplicavel);
+    const atende =
+      typeof viewRow?.atende === 'number'
+        ? viewRow.atende
+        : ativos.filter((r) => r.situacao === 'atende').length;
+    const parcial =
+      typeof viewRow?.parcial === 'number'
+        ? viewRow.parcial
+        : ativos.filter((r) => r.situacao === 'parcial').length;
+    const naoAtende =
+      typeof viewRow?.nao_atende === 'number'
+        ? viewRow.nao_atende
+        : ativos.filter((r) => r.situacao === 'nao_atende').length;
+    const naoAvaliado =
+      typeof viewRow?.nao_avaliado === 'number'
+        ? viewRow.nao_avaliado
+        : ativos.filter((r) => r.situacao === 'nao_avaliado').length;
+    const totalAtivos =
+      typeof viewRow?.total_ativos === 'number'
+        ? viewRow.total_ativos
+        : typeof viewRow?.total === 'number'
+        ? viewRow.total
+        : ativos.length;
+    const corePendentes =
+      typeof viewRow?.core_pendentes === 'number'
+        ? viewRow.core_pendentes
+        : ativos.filter((r) => r.core && r.situacao !== 'atende').length;
+
+    const pctConforme =
+      typeof viewRow?.pct_conforme === 'number'
+        ? Math.round(viewRow.pct_conforme)
+        : totalAtivos > 0
+        ? Math.round((atende / totalAtivos) * 100)
+        : 0;
 
     return {
-      codigo: sec.codigo,
-      nome: sec.nome,
-      totalAtivos: ativos.length,
+      secao: secaoLabel,
+      codigo: extractSecaoCodigo(secaoLabel),
+      nome: secaoLabel.replace(/^\d+[\s.\-–]*/, '') || secaoLabel,
+      totalAtivos,
       atende,
       parcial,
       naoAtende,
-      pendente,
+      naoAvaliado,
       naoAplicavel,
       corePendentes,
       pctConforme,
@@ -132,77 +227,78 @@ export function computeSecaoMetrics(requisitos: ProjetoRequisito[]): SecaoMetric
   });
 }
 
-export function computeGargalos(requisitos: ProjetoRequisito[], evidencias: Evidencia[]) {
-  const atrasados = requisitos.filter(
-    (r) => r.atrasado && r.situacao !== 'atende' && r.situacao !== 'nao_aplicavel'
+export function computeGargalos(pendencias: Pendencia[], evidencias: Evidencia[]) {
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const atrasadas = pendencias.filter(
+    (p) => p.status !== 'concluida' && p.status !== 'cancelada' && p.prazo && p.prazo < todayStr
   ).length;
-  const devolvidas = evidencias.filter((e) => e.etapa === 'devolvida').length;
-  const aguardandoGestor = evidencias.filter((e) => e.etapa === 'aguardando_gestor').length;
-  const aguardandoConsultor = evidencias.filter((e) => e.etapa === 'aguardando_consultor').length;
+  const devolvidas = evidencias.filter((e) => e.status === 'devolvida').length;
+  const aguardandoPendente = evidencias.filter((e) => e.status === 'pendente').length;
+  const aguardandoRevisao = evidencias.filter((e) => e.status === 'em_revisao').length;
 
   return {
-    atrasados,
+    atrasadas,
     devolvidas,
-    aguardandoAprovacao: aguardandoGestor + aguardandoConsultor,
-    aguardandoGestor,
-    aguardandoConsultor,
+    aguardandoAprovacao: aguardandoPendente + aguardandoRevisao,
+    aguardandoPendente,
+    aguardandoRevisao,
   };
 }
 
-export function daysUntilIAC(dateStr: string): number {
-  const target = new Date(dateStr + 'T00:00:00');
+export function daysUntilDate(dateStr: string | null): number | null {
+  if (!dateStr) return null;
+  const target = new Date(dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00`);
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   const diffMs = target.getTime() - today.getTime();
   return Math.ceil(diffMs / (1000 * 60 * 60 * 24));
 }
 
-export function getSituacaoMeta(situacao: SituacaoRequisito): {
+export function getSituacaoMeta(
+  situacao: SituacaoRequisito | string,
+  aplicavel = true
+): {
   label: string;
   textClass: string;
   bgClass: string;
-  dotColor: string;
 } {
+  if (!aplicavel) {
+    return {
+      label: 'Não Aplicável (N/A)',
+      textClass: 'text-[#475569]',
+      bgClass: 'bg-[#64748b]/12',
+    };
+  }
   switch (situacao) {
     case 'atende':
       return {
-        label: 'Conforme',
+        label: 'Atende',
         textClass: 'text-[#047857]',
         bgClass: 'bg-[#10b981]/10',
-        dotColor: '#10b981',
       };
     case 'parcial':
       return {
         label: 'Parcial',
         textClass: 'text-[#b45309]',
         bgClass: 'bg-[#f59e0b]/12',
-        dotColor: '#f59e0b',
       };
     case 'nao_atende':
       return {
         label: 'Não Atende',
         textClass: 'text-[#b91c1c]',
         bgClass: 'bg-[#ef4444]/10',
-        dotColor: '#ef4444',
-      };
-    case 'nao_aplicavel':
-      return {
-        label: 'Não Aplicável (N/A)',
-        textClass: 'text-[#475569]',
-        bgClass: 'bg-[#64748b]/12',
-        dotColor: '#64748b',
       };
     default:
       return {
-        label: 'Em Avaliação',
+        label: 'Não Avaliado',
         textClass: 'text-slate-600',
         bgClass: 'bg-slate-100',
-        dotColor: '#94a3b8',
       };
   }
 }
 
-export function formatDateTimeBR(iso: string): string {
+export function formatDateTimeBR(iso: string | null): string {
+  if (!iso) return '—';
   try {
     const d = new Date(iso);
     return new Intl.DateTimeFormat('pt-BR', {
@@ -217,7 +313,8 @@ export function formatDateTimeBR(iso: string): string {
   }
 }
 
-export function formatDateBR(dateStr: string): string {
+export function formatDateBR(dateStr: string | null): string {
+  if (!dateStr) return '—';
   try {
     const d = new Date(dateStr.includes('T') ? dateStr : `${dateStr}T00:00:00`);
     return new Intl.DateTimeFormat('pt-BR', {

@@ -1,644 +1,1359 @@
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
-import {
-  PERFIS_ONA_26,
-  SEED_AREAS,
-  SEED_AUDIT_LOGS,
-  SEED_CONSULTORIAS,
-  SEED_EVIDENCIAS,
-  SEED_FRAMEWORKS,
-  SEED_MAGIC_LINKS,
-  SEED_MEMBROS,
-  SEED_PROJETOS,
-  SEED_REQUISITOS,
-  SEED_UNIDADES,
-} from '../data/onaSeed';
+import { requireSupabase, supabase } from '../lib/supabase';
 import type {
-  Area,
   AuditLogEntry,
-  AuthSession,
+  AuthContext,
+  Cliente,
   Consultoria,
-  EscopoRequisito,
-  EtapaEvidencia,
   Evidencia,
   Framework,
   FrameworkParametros,
-  MagicLink,
+  FrameworkRequisito,
+  LinkAcesso,
   Membro,
   MotivoDevolucao,
   OnaNivel,
-  PerfilONA,
-  PlanoAcao5W2H,
+  Pendencia,
+  Perfil,
   Projeto,
-  ProjetoRequisito,
+  Requisito,
+  Setor,
   SituacaoRequisito,
+  StatusEvidencia,
+  StatusPendencia,
   Unidade,
+  UnidadePerfil,
+  VwProntidao,
+  VwProntidaoNivel,
+  VwProntidaoSecao,
+  VwRequisitoPronto,
 } from '../types/quali';
 
-const STORAGE_KEY = 'essence_quali_workspace_v1';
-
-export interface WorkspaceState {
-  consultorias: Consultoria[];
-  unidades: Unidade[];
-  frameworks: Framework[];
-  projetos: Projeto[];
-  perfisONA: PerfilONA[];
-  areas: Area[];
-  membros: Membro[];
-  requisitos: ProjetoRequisito[];
-  evidencias: Evidencia[];
-  magicLinks: MagicLink[];
-  auditLogs: AuditLogEntry[];
-  dataSource: 'supabase' | 'local';
+export function formatSupabaseError(err: unknown): string {
+  if (!err) return 'Erro desconhecido no Supabase.';
+  if (typeof err === 'string') return err;
+  const e = err as { message?: string; details?: string; hint?: string; code?: string };
+  const parts = [e.message, e.details, e.hint].filter(Boolean);
+  if (e.code) return `[${e.code}] ${parts.join(' · ')}`;
+  return parts.join(' · ') || 'Falha na operação com o Supabase.';
 }
 
-function loadLocalWorkspace(): WorkspaceState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as WorkspaceState;
-      if (parsed && Array.isArray(parsed.projetos) && parsed.projetos.length > 0) {
-        return {
-          ...parsed,
-          perfisONA: parsed.perfisONA?.length === 26 ? parsed.perfisONA : PERFIS_ONA_26,
-          dataSource: 'local',
-        };
-      }
-    }
-  } catch {
-    // ignore storage read error
-  }
-  const initial: WorkspaceState = {
-    consultorias: SEED_CONSULTORIAS,
-    unidades: SEED_UNIDADES,
-    frameworks: SEED_FRAMEWORKS,
-    projetos: SEED_PROJETOS,
-    perfisONA: PERFIS_ONA_26,
-    areas: SEED_AREAS,
-    membros: SEED_MEMBROS,
-    requisitos: SEED_REQUISITOS,
-    evidencias: SEED_EVIDENCIAS,
-    magicLinks: SEED_MAGIC_LINKS,
-    auditLogs: SEED_AUDIT_LOGS,
-    dataSource: 'local',
-  };
-  saveLocalWorkspace(initial);
-  return initial;
+export async function sha256Hex(data: string | ArrayBuffer): Promise<string> {
+  const buffer =
+    typeof data === 'string' ? new TextEncoder().encode(data).buffer : data;
+  const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
-export function saveLocalWorkspace(state: WorkspaceState): void {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  } catch {
-    // ignore storage quota errors
+export async function signInWithSupabase(
+  email: string,
+  password: string
+): Promise<AuthContext> {
+  const client = requireSupabase();
+  const { data: authData, error: authErr } = await client.auth.signInWithPassword({
+    email: email.trim(),
+    password,
+  });
+  if (authErr || !authData.user) {
+    throw new Error(formatSupabaseError(authErr ?? 'Credenciais inválidas.'));
   }
-}
 
-export async function signInSupabase(email: string, password: string): Promise<{ session: AuthSession | null; error: string | null }> {
-  if (!supabase || !isSupabaseConfigured) {
-    return {
-      session: null,
-      error: 'Variáveis VITE_SUPABASE_URL e VITE_SUPABASE_ANON_KEY não configuradas neste ambiente. Utilize o acesso demonstrativo ou configure o .env.',
-    };
+  const { data: membro, error: memErr } = await client
+    .from('membros')
+    .select('id, consultoria_id, user_id, nome, papel, unidade_id, setor_id, ativo, criado_em')
+    .eq('user_id', authData.user.id)
+    .eq('ativo', true)
+    .limit(1)
+    .maybeSingle();
+
+  if (memErr) {
+    throw new Error(
+      `Erro ao consultar tabela membros (verifique RLS): ${formatSupabaseError(memErr)}`
+    );
   }
-  const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-  if (error || !data.user) {
-    return { session: null, error: error?.message ?? 'Falha ao autenticar no Supabase.' };
+  if (!membro) {
+    throw new Error(
+      `Usuário autenticado (${authData.user.id}), mas nenhum registro ativo foi encontrado na tabela public.membros para este user_id.`
+    );
   }
-  const meta = data.user.user_metadata || {};
+
   return {
-    session: {
-      userId: data.user.id,
-      email: data.user.email ?? email,
-      nome: (meta.full_name as string) || (meta.nome as string) || email.split('@')[0],
-      papel: (meta.papel as AuthSession['papel']) || 'consultor',
-      mode: 'supabase',
-    },
-    error: null,
+    userId: authData.user.id,
+    email: authData.user.email ?? email,
+    membro: membro as Membro,
+  };
+}
+
+export async function restoreAuthSession(): Promise<AuthContext | null> {
+  if (!supabase) return null;
+  const { data: sessionData, error: sessErr } = await supabase.auth.getSession();
+  if (sessErr) {
+    throw new Error(formatSupabaseError(sessErr));
+  }
+  const user = sessionData.session?.user;
+  if (!user) return null;
+
+  const { data: membro, error: memErr } = await supabase
+    .from('membros')
+    .select('id, consultoria_id, user_id, nome, papel, unidade_id, setor_id, ativo, criado_em')
+    .eq('user_id', user.id)
+    .eq('ativo', true)
+    .limit(1)
+    .maybeSingle();
+
+  if (memErr) {
+    throw new Error(
+      `Erro ao consultar membros (verifique RLS): ${formatSupabaseError(memErr)}`
+    );
+  }
+  if (!membro) {
+    throw new Error(
+      `Sessão ativa (${user.email}), porém sem vínculo ativo em public.membros.`
+    );
+  }
+
+  return {
+    userId: user.id,
+    email: user.email ?? '',
+    membro: membro as Membro,
   };
 }
 
 export async function signOutSupabase(): Promise<void> {
-  if (supabase && isSupabaseConfigured) {
-    await supabase.auth.signOut();
+  if (supabase) {
+    const { error } = await supabase.auth.signOut();
+    if (error) throw new Error(formatSupabaseError(error));
   }
 }
 
-async function safeSelect<T>(table: string): Promise<T[] | null> {
-  if (!supabase || !isSupabaseConfigured) return null;
-  try {
-    const { data, error } = await supabase.from(table).select('*');
-    if (error || !data) return null;
-    return data as T[];
-  } catch {
-    return null;
-  }
+export interface ConsultoriaCatalog {
+  consultoria: Consultoria;
+  clientes: Cliente[];
+  unidades: Unidade[];
+  projetos: Projeto[];
+  frameworks: Framework[];
+  perfis: Perfil[];
+  unidadePerfis: UnidadePerfil[];
+  setores: Setor[];
+  membros: Membro[];
 }
 
-function mapRawRequisito(r: Record<string, unknown>, fallbackProjetoId: string): ProjetoRequisito {
-  const nivelNum = Number(r.nivel ?? 1);
-  const nivel: OnaNivel = nivelNum === 3 ? 3 : nivelNum === 2 ? 2 : 1;
-  const situacaoRaw = String(r.situacao ?? r.status ?? 'pendente').toLowerCase();
-  const situacao: SituacaoRequisito =
-    situacaoRaw === 'atende' || situacaoRaw === 'conforme'
-      ? 'atende'
-      : situacaoRaw === 'parcial'
-      ? 'parcial'
-      : situacaoRaw === 'nao_atende' || situacaoRaw === 'nao_conforme'
-      ? 'nao_atende'
-      : situacaoRaw === 'nao_aplicavel' || situacaoRaw === 'na'
-      ? 'nao_aplicavel'
-      : 'pendente';
+export async function fetchConsultoriaCatalog(
+  consultoriaId: string
+): Promise<ConsultoriaCatalog> {
+  const client = requireSupabase();
 
-  const escopoRaw = String(r.escopo ?? 'unidade').toLowerCase();
-  const escopo: EscopoRequisito = escopoRaw === 'rede' ? 'rede' : 'unidade';
+  const [
+    consRes,
+    cliRes,
+    uniRes,
+    projRes,
+    fwRes,
+    perfRes,
+    uniPerfRes,
+    setRes,
+    memRes,
+  ] = await Promise.all([
+    client
+      .from('consultorias')
+      .select('id, nome, criado_em')
+      .eq('id', consultoriaId)
+      .single(),
+    client
+      .from('clientes')
+      .select('id, consultoria_id, nome, criado_em')
+      .eq('consultoria_id', consultoriaId)
+      .order('nome', { ascending: true }),
+    client
+      .from('unidades')
+      .select('id, consultoria_id, cliente_id, nome, cidade_uf, criado_em')
+      .eq('consultoria_id', consultoriaId)
+      .order('nome', { ascending: true }),
+    client
+      .from('projetos')
+      .select('id, consultoria_id, unidade_id, framework_id, titulo, nivel_alvo, data_alvo, status, criado_em')
+      .eq('consultoria_id', consultoriaId)
+      .order('criado_em', { ascending: false }),
+    client
+      .from('frameworks')
+      .select('id, consultoria_id, nome, versao, parametros, ativo, criado_em')
+      .eq('consultoria_id', consultoriaId)
+      .order('criado_em', { ascending: false }),
+    client
+      .from('perfis')
+      .select('id, consultoria_id, nome, codigo, descricao, ordem, ativo')
+      .eq('consultoria_id', consultoriaId)
+      .eq('ativo', true)
+      .order('ordem', { ascending: true }),
+    client
+      .from('unidade_perfis')
+      .select('id, consultoria_id, unidade_id, perfil_id, ativo, criado_em')
+      .eq('consultoria_id', consultoriaId),
+    client
+      .from('setores')
+      .select('id, consultoria_id, unidade_id, nome, slug, responsavel_nome, responsavel_contato')
+      .eq('consultoria_id', consultoriaId)
+      .order('nome', { ascending: true }),
+    client
+      .from('membros')
+      .select('id, consultoria_id, user_id, nome, papel, unidade_id, setor_id, ativo, criado_em')
+      .eq('consultoria_id', consultoriaId)
+      .order('nome', { ascending: true }),
+  ]);
+
+  const errors: string[] = [];
+  if (consRes.error) errors.push(`consultorias: ${formatSupabaseError(consRes.error)}`);
+  if (cliRes.error) errors.push(`clientes: ${formatSupabaseError(cliRes.error)}`);
+  if (uniRes.error) errors.push(`unidades: ${formatSupabaseError(uniRes.error)}`);
+  if (projRes.error) errors.push(`projetos: ${formatSupabaseError(projRes.error)}`);
+  if (fwRes.error) errors.push(`frameworks: ${formatSupabaseError(fwRes.error)}`);
+  if (perfRes.error) errors.push(`perfis: ${formatSupabaseError(perfRes.error)}`);
+  if (uniPerfRes.error) errors.push(`unidade_perfis: ${formatSupabaseError(uniPerfRes.error)}`);
+  if (setRes.error) errors.push(`setores: ${formatSupabaseError(setRes.error)}`);
+  if (memRes.error) errors.push(`membros: ${formatSupabaseError(memRes.error)}`);
+
+  if (errors.length > 0) {
+    throw new Error(errors.join(' | '));
+  }
 
   return {
-    id: String(r.id ?? crypto.randomUUID()),
-    projeto_id: String(r.projeto_id ?? fallbackProjetoId),
-    requisito_id: String(r.requisito_id ?? r.framework_requisito_id ?? r.id ?? ''),
-    codigo: String(r.codigo ?? '1.1.01'),
-    secao_codigo: String(r.secao_codigo ?? String(r.codigo ?? '1').split('.')[0] ?? '1'),
-    secao_nome: String(r.secao_nome ?? r.secao ?? 'Gestão Organizacional'),
-    subsecao_codigo: String(r.subsecao_codigo ?? String(r.codigo ?? '1.1').split('.').slice(0, 2).join('.') ?? '1.1'),
-    subsecao_nome: String(r.subsecao_nome ?? r.subsecao ?? 'Subseção'),
-    grupo_nome: String(r.grupo_nome ?? r.grupo ?? 'Requisitos Gerais'),
-    nivel,
-    is_core: Boolean(r.is_core ?? r.core ?? false),
-    titulo_humano: String(r.titulo_humano ?? r.titulo ?? r.descricao ?? 'Requisito ONA'),
-    descricao_normativa: String(r.descricao_normativa ?? r.descricao ?? ''),
-    orientacao_evidencia: String(r.orientacao_evidencia ?? r.orientacao ?? 'Anexar registro comprobatório vigente sem dados sensíveis de pacientes.'),
-    escopo,
-    situacao,
-    area_id: r.area_id ? String(r.area_id) : null,
-    responsavel_id: r.responsavel_id ? String(r.responsavel_id) : null,
-    prazo: r.prazo ? String(r.prazo) : null,
-    atrasado: Boolean(r.atrasado ?? false),
-    justificativa_na: r.justificativa_na ? String(r.justificativa_na) : undefined,
-    perfis_aplicaveis: Array.isArray(r.perfis_aplicaveis) ? (r.perfis_aplicaveis as string[]) : ['servicos_ambulatoriais'],
-    plano_5w2h: (r.plano_5w2h as PlanoAcao5W2H | null) ?? null,
-    updated_at: String(r.updated_at ?? new Date().toISOString()),
+    consultoria: consRes.data as Consultoria,
+    clientes: (cliRes.data ?? []) as Cliente[],
+    unidades: (uniRes.data ?? []) as Unidade[],
+    projetos: (projRes.data ?? []) as Projeto[],
+    frameworks: (fwRes.data ?? []) as Framework[],
+    perfis: (perfRes.data ?? []) as Perfil[],
+    unidadePerfis: (uniPerfRes.data ?? []) as UnidadePerfil[],
+    setores: (setRes.data ?? []) as Setor[],
+    membros: (memRes.data ?? []) as Membro[],
   };
 }
 
-export async function loadWorkspaceData(useSupabase: boolean): Promise<WorkspaceState> {
-  const local = loadLocalWorkspace();
-  if (!useSupabase || !supabase || !isSupabaseConfigured) {
-    return local;
-  }
-
-  try {
-    const [
-      consultoriasRaw,
-      unidadesRaw,
-      frameworksRaw,
-      projetosRaw,
-      areasRaw,
-      membrosRaw,
-      requisitosRaw,
-      evidenciasRaw,
-      auditPrimary,
-      auditSecondary,
-      perfisRaw,
-    ] = await Promise.all([
-      safeSelect<Record<string, unknown>>('consultorias'),
-      safeSelect<Record<string, unknown>>('unidades'),
-      safeSelect<Record<string, unknown>>('frameworks'),
-      safeSelect<Record<string, unknown>>('projetos'),
-      safeSelect<Record<string, unknown>>('areas'),
-      safeSelect<Record<string, unknown>>('membros'),
-      safeSelect<Record<string, unknown>>('projeto_requisitos'),
-      safeSelect<Record<string, unknown>>('evidencias'),
-      safeSelect<Record<string, unknown>>('auditoria'),
-      safeSelect<Record<string, unknown>>('audit_logs'),
-      safeSelect<Record<string, unknown>>('perfis_ona'),
-    ]);
-
-    const consultorias: Consultoria[] =
-      consultoriasRaw && consultoriasRaw.length > 0
-        ? consultoriasRaw.map((c) => ({
-            id: String(c.id),
-            nome: String(c.nome ?? 'Essence Saúde Corporativa'),
-            slug: String(c.slug ?? 'essence-saude'),
-            plano: c.plano ? String(c.plano) : undefined,
-          }))
-        : local.consultorias;
-
-    const unidades: Unidade[] =
-      unidadesRaw && unidadesRaw.length > 0
-        ? unidadesRaw.map((u) => ({
-            id: String(u.id),
-            consultoria_id: String(u.consultoria_id ?? consultorias[0].id),
-            cliente_nome: String(u.cliente_nome ?? u.cliente ?? 'Instituição Cliente'),
-            nome: String(u.nome ?? 'Unidade Operacional'),
-            cidade_uf: String(u.cidade_uf ?? u.cidade ?? 'Cidade / UF'),
-            tipo_unidade: String(u.tipo_unidade ?? 'Reabilitação Hospitalar e Ambulatorial'),
-          }))
-        : local.unidades;
-
-    const frameworks: Framework[] =
-      frameworksRaw && frameworksRaw.length > 0
-        ? frameworksRaw.map((f) => {
-            const p = (f.parametros as Record<string, unknown>) || {};
-            return {
-              id: String(f.id),
-              nome: String(f.nome ?? 'Manual OPSS ONA 2026–2029'),
-              versao: String(f.versao ?? '2026.1'),
-              total_requisitos: Number(f.total_requisitos ?? 780),
-              parametros: {
-                corte_n1_total: Number(p.corte_n1_total ?? 80),
-                corte_n1_core: Number(p.corte_n1_core ?? 100),
-                corte_n2_total: Number(p.corte_n2_total ?? 80),
-                corte_n2_core: Number(p.corte_n2_core ?? 100),
-                corte_n3_total: Number(p.corte_n3_total ?? 90),
-                corte_n3_core: Number(p.corte_n3_core ?? 100),
-              },
-            };
-          })
-        : local.frameworks;
-
-    const projetos: Projeto[] =
-      projetosRaw && projetosRaw.length > 0
-        ? projetosRaw.map((p) => {
-            const n = Number(p.nivel_alvo ?? 3);
-            return {
-              id: String(p.id),
-              consultoria_id: String(p.consultoria_id ?? consultorias[0].id),
-              unidade_id: String(p.unidade_id ?? unidades[0].id),
-              framework_id: String(p.framework_id ?? frameworks[0].id),
-              nome: String(p.nome ?? 'Acreditação ONA 2026–2029'),
-              nivel_alvo: n === 1 ? 1 : n === 2 ? 2 : 3,
-              data_visita_iac: String(p.data_visita_iac ?? '2027-02-18'),
-              perfis_selecionados: Array.isArray(p.perfis_selecionados)
-                ? (p.perfis_selecionados as string[])
-                : ['servicos_ambulatoriais'],
-              parametros: (p.parametros as FrameworkParametros) || frameworks[0].parametros,
-              status: (p.status as Projeto['status']) || 'ativo',
-              created_at: String(p.created_at ?? new Date().toISOString()),
-            };
-          })
-        : local.projetos;
-
-    const defaultProjId = projetos[0]?.id ?? local.projetos[0].id;
-
-    const areas: Area[] =
-      areasRaw && areasRaw.length > 0
-        ? areasRaw.map((a) => ({
-            id: String(a.id),
-            projeto_id: String(a.projeto_id ?? defaultProjId),
-            nome: String(a.nome ?? 'Área Assistencial'),
-            gestor_nome: a.gestor_nome ? String(a.gestor_nome) : null,
-            gestor_email: a.gestor_email ? String(a.gestor_email) : null,
-            customizada: Boolean(a.customizada ?? false),
-            escopo_padrao: a.escopo_padrao === 'rede' ? 'rede' : 'unidade',
-          }))
-        : local.areas;
-
-    const membros: Membro[] =
-      membrosRaw && membrosRaw.length > 0
-        ? membrosRaw.map((m) => ({
-            id: String(m.id),
-            projeto_id: String(m.projeto_id ?? defaultProjId),
-            area_id: String(m.area_id ?? areas[0]?.id ?? ''),
-            nome: String(m.nome ?? 'Profissional'),
-            cargo: String(m.cargo ?? 'Equipe Assistencial'),
-            email: String(m.email ?? ''),
-            papel: (m.papel as Membro['papel']) || 'executor',
-          }))
-        : local.membros;
-
-    const requisitos: ProjetoRequisito[] =
-      requisitosRaw && requisitosRaw.length > 0
-        ? requisitosRaw.map((r) => mapRawRequisito(r, defaultProjId))
-        : local.requisitos;
-
-    const evidencias: Evidencia[] =
-      evidenciasRaw && evidenciasRaw.length > 0
-        ? evidenciasRaw.map((e) => ({
-            id: String(e.id),
-            projeto_id: String(e.projeto_id ?? defaultProjId),
-            projeto_requisito_id: String(e.projeto_requisito_id ?? e.requisito_id ?? ''),
-            area_id: e.area_id ? String(e.area_id) : null,
-            titulo: String(e.titulo ?? 'Evidência Anexada'),
-            observacao: String(e.observacao ?? ''),
-            arquivo_nome: String(e.arquivo_nome ?? 'evidencia.pdf'),
-            arquivo_tipo: String(e.arquivo_tipo ?? 'application/pdf'),
-            arquivo_url: String(e.arquivo_url ?? ''),
-            contem_dado_pessoal: Boolean(e.contem_dado_pessoal ?? false),
-            lgpd_confirmado: Boolean(e.lgpd_confirmado ?? true),
-            etapa: (e.etapa as EtapaEvidencia) || 'aguardando_gestor',
-            enviado_por: String(e.enviado_por ?? 'Equipe'),
-            enviado_canal: e.enviado_canal === 'Link Mágico' ? 'Link Mágico' : 'Web',
-            enviado_em: String(e.enviado_em ?? e.created_at ?? new Date().toISOString()),
-            conferido_por: e.conferido_por ? String(e.conferido_por) : undefined,
-            aprovado_por: e.aprovado_por ? String(e.aprovado_por) : undefined,
-            motivo_devolucao: e.motivo_devolucao as MotivoDevolucao | undefined,
-            comentario_revisao: e.comentario_revisao ? String(e.comentario_revisao) : undefined,
-          }))
-        : local.evidencias;
-
-    const rawLogs = auditPrimary && auditPrimary.length > 0 ? auditPrimary : auditSecondary;
-    const auditLogs: AuditLogEntry[] =
-      rawLogs && rawLogs.length > 0
-        ? rawLogs.map((l) => ({
-            id: String(l.id),
-            projeto_id: String(l.projeto_id ?? defaultProjId),
-            usuario_nome: String(l.usuario_nome ?? l.ator_nome ?? 'Sistema'),
-            usuario_papel: String(l.usuario_papel ?? 'Consultor'),
-            area_nome: String(l.area_nome ?? 'Geral'),
-            acao: String(l.acao ?? 'ATUALIZACAO'),
-            entidade: String(l.entidade ?? 'Requisito'),
-            entidade_codigo: l.entidade_codigo ? String(l.entidade_codigo) : undefined,
-            canal: l.canal === 'Link Mágico' ? 'Link Mágico' : 'Web',
-            detalhes: String(l.detalhes ?? ''),
-            antes: l.antes ? String(l.antes) : undefined,
-            depois: l.depois ? String(l.depois) : undefined,
-            created_at: String(l.created_at ?? new Date().toISOString()),
-          }))
-        : local.auditLogs;
-
-    const perfisONA: PerfilONA[] =
-      perfisRaw && perfisRaw.length >= 26
-        ? perfisRaw.map((pf, idx) => ({
-            id: String(pf.id ?? pf.slug ?? `p_${idx}`),
-            codigo: String(pf.codigo ?? `P${String(idx + 1).padStart(2, '0')}`),
-            nome: String(pf.nome ?? ''),
-            categoria: String(pf.categoria ?? 'ONA OPSS'),
-            descricao: String(pf.descricao ?? ''),
-          }))
-        : PERFIS_ONA_26;
-
-    return {
-      consultorias,
-      unidades,
-      frameworks,
-      projetos,
-      perfisONA,
-      areas,
-      membros,
-      requisitos,
-      evidencias,
-      magicLinks: local.magicLinks,
-      auditLogs,
-      dataSource: 'supabase',
-    };
-  } catch {
-    return local;
-  }
+export interface ProjetoWorkspaceData {
+  requisitos: Requisito[];
+  pendencias: Pendencia[];
+  evidencias: Evidencia[];
+  linksAcesso: LinkAcesso[];
+  auditLogs: AuditLogEntry[];
+  vwProntidao: VwProntidao[];
+  vwProntidaoNivel: VwProntidaoNivel[];
+  vwProntidaoSecao: VwProntidaoSecao[];
+  vwRequisitoPronto: VwRequisitoPronto[];
 }
 
-export interface CreateProjetoInput {
+export async function fetchAllProjetoRequisitos(projetoId: string): Promise<Requisito[]> {
+  const client = requireSupabase();
+  const pageSize = 1000;
+  let from = 0;
+  const all: Requisito[] = [];
+
+  while (true) {
+    const { data, error } = await client
+      .from('requisitos')
+      .select(
+        'id, consultoria_id, projeto_id, unidade_id, setor_id, fase_id, origem_id, codigo, secao, titulo_humano, orientacao_evidencia, tipo_evidencia, nivel, core, aplicavel, justificativa_na, situacao, observacao, atualizado_em'
+      )
+      .eq('projeto_id', projetoId)
+      .order('codigo', { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      throw new Error(`requisitos: ${formatSupabaseError(error)}`);
+    }
+    const batch = (data ?? []) as Requisito[];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return all;
+}
+
+export async function fetchProjetoData(projetoId: string): Promise<ProjetoWorkspaceData> {
+  const client = requireSupabase();
+
+  const [
+    requisitos,
+    pendRes,
+    evRes,
+    linksRes,
+    auditRes,
+    vwProntRes,
+    vwNivelRes,
+    vwSecaoRes,
+    vwReqProntoRes,
+  ] = await Promise.all([
+    fetchAllProjetoRequisitos(projetoId),
+    client
+      .from('pendencias')
+      .select(
+        'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, titulo, responsavel_nome, responsavel_contato, prazo, status, origem, criado_em, concluida_em'
+      )
+      .eq('projeto_id', projetoId)
+      .order('criado_em', { ascending: false }),
+    client
+      .from('evidencias')
+      .select(
+        'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, pendencia_id, storage_path, mime, sha256, enviado_por, enviado_em, contem_dado_pessoal, status, motivo_devolucao, revisado_por, revisado_em'
+      )
+      .eq('projeto_id', projetoId)
+      .order('enviado_em', { ascending: false }),
+    client
+      .from('links_acesso')
+      .select(
+        'id, consultoria_id, projeto_id, setor_id, token_hash, destinatario, expira_em, revogado, ultimo_uso, criado_em'
+      )
+      .eq('projeto_id', projetoId)
+      .order('criado_em', { ascending: false }),
+    client
+      .from('audit_log')
+      .select(
+        'id, consultoria_id, projeto_id, ator, acao, entidade, entidade_id, antes, depois, criado_em'
+      )
+      .eq('projeto_id', projetoId)
+      .order('criado_em', { ascending: false })
+      .limit(250),
+    client.from('vw_prontidao').select('*').eq('projeto_id', projetoId),
+    client.from('vw_prontidao_nivel').select('*').eq('projeto_id', projetoId),
+    client.from('vw_prontidao_secao').select('*').eq('projeto_id', projetoId),
+    client.from('vw_requisito_pronto').select('*').eq('projeto_id', projetoId),
+  ]);
+
+  const errors: string[] = [];
+  if (pendRes.error) errors.push(`pendencias: ${formatSupabaseError(pendRes.error)}`);
+  if (evRes.error) errors.push(`evidencias: ${formatSupabaseError(evRes.error)}`);
+  if (linksRes.error) errors.push(`links_acesso: ${formatSupabaseError(linksRes.error)}`);
+  if (auditRes.error) errors.push(`audit_log: ${formatSupabaseError(auditRes.error)}`);
+  if (errors.length > 0) {
+    throw new Error(errors.join(' | '));
+  }
+
+  return {
+    requisitos,
+    pendencias: (pendRes.data ?? []) as Pendencia[],
+    evidencias: (evRes.data ?? []) as Evidencia[],
+    linksAcesso: (linksRes.data ?? []) as LinkAcesso[],
+    auditLogs: (auditRes.data ?? []) as AuditLogEntry[],
+    vwProntidao: vwProntRes.error ? [] : ((vwProntRes.data ?? []) as VwProntidao[]),
+    vwProntidaoNivel: vwNivelRes.error
+      ? []
+      : ((vwNivelRes.data ?? []) as VwProntidaoNivel[]),
+    vwProntidaoSecao: vwSecaoRes.error
+      ? []
+      : ((vwSecaoRes.data ?? []) as VwProntidaoSecao[]),
+    vwRequisitoPronto: vwReqProntoRes.error
+      ? []
+      : ((vwReqProntoRes.data ?? []) as VwRequisitoPronto[]),
+  };
+}
+
+export async function recordAuditLog(entry: {
+  consultoria_id: string;
+  projeto_id: string | null;
+  ator: string;
+  acao: string;
+  entidade: string;
+  entidade_id?: string | null;
+  antes?: unknown;
+  depois?: unknown;
+}): Promise<AuditLogEntry | null> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('audit_log')
+    .insert({
+      consultoria_id: entry.consultoria_id,
+      projeto_id: entry.projeto_id,
+      ator: entry.ator,
+      acao: entry.acao,
+      entidade: entry.entidade,
+      entidade_id: entry.entidade_id ?? null,
+      antes: entry.antes ?? null,
+      depois: entry.depois ?? null,
+    })
+    .select(
+      'id, consultoria_id, projeto_id, ator, acao, entidade, entidade_id, antes, depois, criado_em'
+    )
+    .single();
+
+  if (error) {
+    throw new Error(`audit_log: ${formatSupabaseError(error)}`);
+  }
+  return data as AuditLogEntry;
+}
+
+// Clientes & Unidades
+export async function createCliente(
+  consultoriaId: string,
+  nome: string,
+  ator: string
+): Promise<Cliente> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('clientes')
+    .insert({ consultoria_id: consultoriaId, nome: nome.trim() })
+    .select('id, consultoria_id, nome, criado_em')
+    .single();
+  if (error || !data) throw new Error(formatSupabaseError(error));
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: null,
+    ator,
+    acao: 'CRIOU_CLIENTE',
+    entidade: 'clientes',
+    entidade_id: data.id,
+    depois: { nome: data.nome },
+  }).catch(() => null);
+
+  return data as Cliente;
+}
+
+export async function createUnidade(
+  payload: {
+    consultoria_id: string;
+    cliente_id: string;
+    nome: string;
+    cidade_uf: string;
+  },
+  ator: string
+): Promise<Unidade> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('unidades')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      cliente_id: payload.cliente_id,
+      nome: payload.nome.trim(),
+      cidade_uf: payload.cidade_uf.trim(),
+    })
+    .select('id, consultoria_id, cliente_id, nome, cidade_uf, criado_em')
+    .single();
+  if (error || !data) throw new Error(formatSupabaseError(error));
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: null,
+    ator,
+    acao: 'CRIOU_UNIDADE',
+    entidade: 'unidades',
+    entidade_id: data.id,
+    depois: { nome: data.nome, cidade_uf: data.cidade_uf },
+  }).catch(() => null);
+
+  return data as Unidade;
+}
+
+// Unidade Perfis
+export async function saveUnidadePerfis(
+  consultoriaId: string,
+  unidadeId: string,
+  selectedPerfilIds: string[],
+  ator: string,
+  projetoId: string | null = null
+): Promise<UnidadePerfil[]> {
+  const client = requireSupabase();
+
+  // Read existing unidade_perfis for this unit
+  const { data: existing, error: exErr } = await client
+    .from('unidade_perfis')
+    .select('id, perfil_id, ativo')
+    .eq('consultoria_id', consultoriaId)
+    .eq('unidade_id', unidadeId);
+
+  if (exErr) throw new Error(`unidade_perfis: ${formatSupabaseError(exErr)}`);
+
+  const existingMap = new Map(
+    (existing ?? []).map((row) => [String(row.perfil_id), row])
+  );
+
+  // Deactivate unchecked
+  const toDeactivate = (existing ?? [])
+    .filter((row) => row.ativo && !selectedPerfilIds.includes(String(row.perfil_id)))
+    .map((row) => row.id);
+
+  if (toDeactivate.length > 0) {
+    const { error: deactErr } = await client
+      .from('unidade_perfis')
+      .update({ ativo: false })
+      .in('id', toDeactivate);
+    if (deactErr) throw new Error(`unidade_perfis: ${formatSupabaseError(deactErr)}`);
+  }
+
+  // Activate existing inactive
+  const toActivate = (existing ?? [])
+    .filter((row) => !row.ativo && selectedPerfilIds.includes(String(row.perfil_id)))
+    .map((row) => row.id);
+
+  if (toActivate.length > 0) {
+    const { error: actErr } = await client
+      .from('unidade_perfis')
+      .update({ ativo: true })
+      .in('id', toActivate);
+    if (actErr) throw new Error(`unidade_perfis: ${formatSupabaseError(actErr)}`);
+  }
+
+  // Insert new ones
+  const toInsert = selectedPerfilIds
+    .filter((pid) => !existingMap.has(pid))
+    .map((pid) => ({
+      consultoria_id: consultoriaId,
+      unidade_id: unidadeId,
+      perfil_id: pid,
+      ativo: true,
+    }));
+
+  if (toInsert.length > 0) {
+    const { error: insErr } = await client.from('unidade_perfis').insert(toInsert);
+    if (insErr) throw new Error(`unidade_perfis: ${formatSupabaseError(insErr)}`);
+  }
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: projetoId,
+    ator,
+    acao: 'ATUALIZOU_UNIDADE_PERFIS',
+    entidade: 'unidade_perfis',
+    entidade_id: unidadeId,
+    depois: { total_perfis: selectedPerfilIds.length, perfis: selectedPerfilIds },
+  }).catch(() => null);
+
+  const { data: updated, error: reloadErr } = await client
+    .from('unidade_perfis')
+    .select('id, consultoria_id, unidade_id, perfil_id, ativo, criado_em')
+    .eq('consultoria_id', consultoriaId);
+  if (reloadErr) throw new Error(formatSupabaseError(reloadErr));
+
+  return (updated ?? []) as UnidadePerfil[];
+}
+
+// Fetch ALL framework_requisitos (paginated for 780+ rows)
+export async function fetchFrameworkRequisitos(
+  frameworkId: string
+): Promise<FrameworkRequisito[]> {
+  const client = requireSupabase();
+  const pageSize = 1000;
+  let from = 0;
+  const all: FrameworkRequisito[] = [];
+
+  while (true) {
+    const { data, error } = await client
+      .from('framework_requisitos')
+      .select(
+        'id, consultoria_id, framework_id, codigo, secao, titulo_humano, orientacao_evidencia, tipo_evidencia, nivel, core, por_setor, setores_sugeridos, ordem'
+      )
+      .eq('framework_id', frameworkId)
+      .order('ordem', { ascending: true })
+      .range(from, from + pageSize - 1);
+
+    if (error) {
+      throw new Error(`framework_requisitos: ${formatSupabaseError(error)}`);
+    }
+    const batch = (data ?? []) as FrameworkRequisito[];
+    all.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+
+  return all;
+}
+
+export interface CreateProjetoPayload {
   consultoria_id: string;
   unidade_id: string;
   framework_id: string;
-  nome: string;
+  titulo: string;
   nivel_alvo: OnaNivel;
-  data_visita_iac: string;
-  perfis_selecionados: string[];
-  parametros: FrameworkParametros;
+  data_alvo: string;
+  perfil_ids: string[];
 }
 
-/**
- * Direct insertion into `projetos` and snapshot cloning from `framework_requisitos` -> `projeto_requisitos`
- * (Replaces broken `criar_projeto` RPC cleanly and reliably).
- */
-export async function createProjetoDireto(
-  input: CreateProjetoInput,
-  currentState: WorkspaceState,
-  actorName: string
+export async function createProjetoWithClone(
+  payload: CreateProjetoPayload,
+  unitSetores: Setor[],
+  ator: string
 ): Promise<{
   projeto: Projeto;
-  clonedRequisitos: ProjetoRequisito[];
-  clonedAreas: Area[];
-  logEntry: AuditLogEntry;
-  persistedRemote: boolean;
+  clonedCount: number;
+  unidadePerfis: UnidadePerfil[];
 }> {
-  const newProjId = `proj-${Date.now()}`;
-  const nowIso = new Date().toISOString();
+  const client = requireSupabase();
 
-  let finalProjeto: Projeto = {
-    id: newProjId,
-    consultoria_id: input.consultoria_id,
-    unidade_id: input.unidade_id,
-    framework_id: input.framework_id,
-    nome: input.nome,
-    nivel_alvo: input.nivel_alvo,
-    data_visita_iac: input.data_visita_iac,
-    perfis_selecionados: input.perfis_selecionados,
-    parametros: input.parametros,
-    status: 'ativo',
-    created_at: nowIso,
+  // 1. Insert directly into projetos
+  const { data: projeto, error: projErr } = await client
+    .from('projetos')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      unidade_id: payload.unidade_id,
+      framework_id: payload.framework_id,
+      titulo: payload.titulo.trim(),
+      nivel_alvo: payload.nivel_alvo,
+      data_alvo: payload.data_alvo || null,
+      status: 'ativo',
+    })
+    .select(
+      'id, consultoria_id, unidade_id, framework_id, titulo, nivel_alvo, data_alvo, status, criado_em'
+    )
+    .single();
+
+  if (projErr || !projeto) {
+    throw new Error(`projetos: ${formatSupabaseError(projErr)}`);
+  }
+
+  // 2. Save selected profiles in unidade_perfis
+  const unidadePerfis = await saveUnidadePerfis(
+    payload.consultoria_id,
+    payload.unidade_id,
+    payload.perfil_ids,
+    ator,
+    projeto.id
+  );
+
+  // 3. Fetch ALL framework_requisitos for the framework (all 780+ items)
+  const fwReqs = await fetchFrameworkRequisitos(payload.framework_id);
+
+  // Helper to match setores_sugeridos to unit setores
+  const findSetorId = (sugeridos: string[] | null): string | null => {
+    if (!sugeridos || sugeridos.length === 0 || unitSetores.length === 0) return null;
+    for (const sug of sugeridos) {
+      const sNorm = sug.trim().toLowerCase();
+      const match = unitSetores.find(
+        (st) =>
+          st.slug.toLowerCase() === sNorm ||
+          st.nome.toLowerCase() === sNorm ||
+          st.nome.toLowerCase().includes(sNorm)
+      );
+      if (match) return match.id;
+    }
+    return null;
   };
 
-  let persistedRemote = false;
-  let clonedRequisitos: ProjetoRequisito[] = [];
-
-  if (supabase && isSupabaseConfigured) {
-    try {
-      const { data: insertedProj, error: projErr } = await supabase
-        .from('projetos')
-        .insert({
-          consultoria_id: input.consultoria_id,
-          unidade_id: input.unidade_id,
-          framework_id: input.framework_id,
-          nome: input.nome,
-          nivel_alvo: input.nivel_alvo,
-          data_visita_iac: input.data_visita_iac,
-          perfis_selecionados: input.perfis_selecionados,
-          parametros: input.parametros,
-          status: 'ativo',
-        })
-        .select()
-        .single();
-
-      if (!projErr && insertedProj) {
-        finalProjeto = {
-          ...finalProjeto,
-          id: String(insertedProj.id),
-        };
-
-        const { data: fwReqs } = await supabase
-          .from('framework_requisitos')
-          .select('*')
-          .eq('framework_id', input.framework_id)
-          .lte('nivel', input.nivel_alvo);
-
-        if (fwReqs && fwReqs.length > 0) {
-          const filtered = fwReqs.filter((fr) => {
-            const perfis = fr.perfis_aplicaveis as string[] | undefined;
-            if (!perfis || perfis.length === 0) return true;
-            return perfis.some((p) => input.perfis_selecionados.includes(p));
-          });
-
-          const snapshotPayload = filtered.map((fr) => ({
-            projeto_id: finalProjeto.id,
-            requisito_id: fr.id,
-            codigo: fr.codigo,
-            secao_codigo: fr.secao_codigo ?? String(fr.codigo ?? '1').split('.')[0],
-            secao_nome: fr.secao_nome ?? fr.secao ?? 'Gestão Organizacional',
-            subsecao_codigo: fr.subsecao_codigo ?? String(fr.codigo ?? '1.1').split('.').slice(0, 2).join('.'),
-            subsecao_nome: fr.subsecao_nome ?? fr.subsecao ?? 'Geral',
-            grupo_nome: fr.grupo_nome ?? fr.grupo ?? 'Geral',
-            nivel: fr.nivel ?? 1,
-            is_core: Boolean(fr.is_core ?? fr.core),
-            titulo_humano: fr.titulo_humano ?? fr.titulo ?? fr.descricao,
-            descricao_normativa: fr.descricao_normativa ?? fr.descricao ?? '',
-            orientacao_evidencia: fr.orientacao_evidencia ?? '',
-            escopo: fr.escopo ?? 'unidade',
-            situacao: 'pendente',
-            perfis_aplicaveis: fr.perfis_aplicaveis ?? [],
-          }));
-
-          // Batch insert into projeto_requisitos (chunks of 150)
-          for (let i = 0; i < snapshotPayload.length; i += 150) {
-            const chunk = snapshotPayload.slice(i, i + 150);
-            await supabase.from('projeto_requisitos').insert(chunk);
-          }
-
-          clonedRequisitos = snapshotPayload.map((item, idx) =>
-            mapRawRequisito({ ...item, id: `${finalProjeto.id}-req-${idx}` }, finalProjeto.id)
-          );
-        }
-        persistedRemote = true;
-      }
-    } catch {
-      persistedRemote = false;
-    }
-  }
-
-  // Fallback / local snapshot cloning from existing seed framework requirements
-  if (clonedRequisitos.length === 0) {
-    const baseTemplate = SEED_REQUISITOS.filter((r) => r.nivel <= input.nivel_alvo);
-    clonedRequisitos = baseTemplate.map((r, idx) => ({
-      ...r,
-      id: `${finalProjeto.id}-req-${idx + 1}`,
-      projeto_id: finalProjeto.id,
-      situacao: 'pendente',
-      atrasado: false,
-      plano_5w2h: null,
-      justificativa_na: undefined,
-      updated_at: nowIso,
-    }));
-  }
-
-  const baseAreas = currentState.areas.filter((a) => a.projeto_id === currentState.projetos[0]?.id);
-  const clonedAreas: Area[] = (baseAreas.length > 0 ? baseAreas : SEED_AREAS).map((a, idx) => ({
-    ...a,
-    id: `${finalProjeto.id}-area-${idx + 1}`,
-    projeto_id: finalProjeto.id,
+  // 4. Batch insert cloned requirements into public.requisitos
+  const rowsToInsert = fwReqs.map((fr) => ({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: projeto.id,
+    unidade_id: payload.unidade_id,
+    setor_id: findSetorId(fr.setores_sugeridos),
+    fase_id: null,
+    origem_id: fr.id,
+    codigo: fr.codigo,
+    secao: fr.secao,
+    titulo_humano: fr.titulo_humano,
+    orientacao_evidencia: fr.orientacao_evidencia,
+    tipo_evidencia: fr.tipo_evidencia,
+    nivel: fr.nivel,
+    core: fr.core,
+    aplicavel: true,
+    justificativa_na: null,
+    situacao: 'nao_avaliado',
+    observacao: null,
   }));
 
-  const logEntry: AuditLogEntry = {
-    id: `log-${Date.now()}`,
-    projeto_id: finalProjeto.id,
-    usuario_nome: actorName,
-    usuario_papel: 'Consultor ONA',
-    area_nome: 'Governança & Projeto',
-    acao: 'CRIOU_PROJETO_DIRETO',
-    entidade: 'Projeto',
-    entidade_codigo: finalProjeto.nome,
-    canal: 'Web',
-    detalhes: `Projeto criado com inserção direta e snapshot de ${clonedRequisitos.length} requisitos (Nível ${input.nivel_alvo}, ${input.perfis_selecionados.length} perfis ONA).`,
-    depois: `${clonedRequisitos.length} requisitos clonados`,
-    created_at: nowIso,
-  };
-
-  if (persistedRemote && supabase) {
-    await persistAuditRemote(logEntry);
+  const chunkSize = 150;
+  for (let i = 0; i < rowsToInsert.length; i += chunkSize) {
+    const chunk = rowsToInsert.slice(i, i + chunkSize);
+    const { error: cloneErr } = await client.from('requisitos').insert(chunk);
+    if (cloneErr) {
+      throw new Error(
+        `Falha na clonagem do lote ${Math.floor(i / chunkSize) + 1} em requisitos: ${formatSupabaseError(cloneErr)}`
+      );
+    }
   }
+
+  // 5. Audit log
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: projeto.id,
+    ator,
+    acao: 'CRIOU_PROJETO_E_CLONOU_REQUISITOS',
+    entidade: 'projetos',
+    entidade_id: projeto.id,
+    depois: {
+      titulo: projeto.titulo,
+      nivel_alvo: projeto.nivel_alvo,
+      requisitos_clonados: rowsToInsert.length,
+    },
+  });
 
   return {
-    projeto: finalProjeto,
-    clonedRequisitos,
-    clonedAreas,
-    logEntry,
-    persistedRemote,
+    projeto: projeto as Projeto,
+    clonedCount: rowsToInsert.length,
+    unidadePerfis,
   };
 }
 
-export async function persistAuditRemote(entry: AuditLogEntry): Promise<void> {
-  if (!supabase || !isSupabaseConfigured) return;
-  try {
-    const { error } = await supabase.from('auditoria').insert({
-      projeto_id: entry.projeto_id,
-      usuario_nome: entry.usuario_nome,
-      usuario_papel: entry.usuario_papel,
-      area_nome: entry.area_nome,
-      acao: entry.acao,
-      entidade: entry.entidade,
-      entidade_codigo: entry.entidade_codigo,
-      canal: entry.canal,
-      detalhes: entry.detalhes,
-      antes: entry.antes,
-      depois: entry.depois,
+// Requisito updates
+export async function updateRequisitoReal(
+  reqId: string,
+  consultoriaId: string,
+  projetoId: string,
+  patch: Partial<
+    Pick<
+      Requisito,
+      'situacao' | 'aplicavel' | 'justificativa_na' | 'setor_id' | 'observacao'
+    >
+  >,
+  antes: unknown,
+  ator: string,
+  acao = 'ATUALIZOU_REQUISITO'
+): Promise<Requisito> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('requisitos')
+    .update({
+      ...patch,
+      atualizado_em: new Date().toISOString(),
+    })
+    .eq('id', reqId)
+    .select(
+      'id, consultoria_id, projeto_id, unidade_id, setor_id, fase_id, origem_id, codigo, secao, titulo_humano, orientacao_evidencia, tipo_evidencia, nivel, core, aplicavel, justificativa_na, situacao, observacao, atualizado_em'
+    )
+    .single();
+
+  if (error || !data) throw new Error(`requisitos: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: projetoId,
+    ator,
+    acao,
+    entidade: 'requisitos',
+    entidade_id: reqId,
+    antes,
+    depois: patch,
+  });
+
+  return data as Requisito;
+}
+
+export async function marcarSecaoNaoAplicavelReal(
+  consultoriaId: string,
+  projetoId: string,
+  secao: string,
+  justificativa: string,
+  ator: string
+): Promise<void> {
+  const client = requireSupabase();
+  const { error } = await client
+    .from('requisitos')
+    .update({
+      aplicavel: false,
+      justificativa_na: justificativa.trim(),
+      atualizado_em: new Date().toISOString(),
+    })
+    .eq('projeto_id', projetoId)
+    .eq('secao', secao);
+
+  if (error) throw new Error(`requisitos: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: projetoId,
+    ator,
+    acao: 'MARCOU_SECAO_NA',
+    entidade: 'requisitos',
+    entidade_id: secao,
+    depois: { aplicavel: false, justificativa_na: justificativa.trim() },
+  });
+}
+
+// Pendencias (5W2H / Action Items)
+export async function createPendenciaReal(
+  payload: {
+    consultoria_id: string;
+    projeto_id: string;
+    unidade_id: string;
+    setor_id: string | null;
+    requisito_id: string | null;
+    titulo: string;
+    responsavel_nome: string | null;
+    responsavel_contato: string | null;
+    prazo: string | null;
+    origem: string;
+  },
+  ator: string
+): Promise<Pendencia> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('pendencias')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      projeto_id: payload.projeto_id,
+      unidade_id: payload.unidade_id,
+      setor_id: payload.setor_id,
+      requisito_id: payload.requisito_id,
+      titulo: payload.titulo.trim(),
+      responsavel_nome: payload.responsavel_nome?.trim() || null,
+      responsavel_contato: payload.responsavel_contato?.trim() || null,
+      prazo: payload.prazo || null,
+      status: 'aberta',
+      origem: payload.origem,
+    })
+    .select(
+      'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, titulo, responsavel_nome, responsavel_contato, prazo, status, origem, criado_em, concluida_em'
+    )
+    .single();
+
+  if (error || !data) throw new Error(`pendencias: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: payload.projeto_id,
+    ator,
+    acao: 'CRIOU_PENDENCIA_5W2H',
+    entidade: 'pendencias',
+    entidade_id: data.id,
+    depois: { titulo: data.titulo, prazo: data.prazo },
+  });
+
+  return data as Pendencia;
+}
+
+export async function updatePendenciaStatusReal(
+  pendenciaId: string,
+  consultoriaId: string,
+  projetoId: string,
+  status: StatusPendencia,
+  ator: string
+): Promise<Pendencia> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('pendencias')
+    .update({
+      status,
+      concluida_em: status === 'concluida' ? new Date().toISOString() : null,
+    })
+    .eq('id', pendenciaId)
+    .select(
+      'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, titulo, responsavel_nome, responsavel_contato, prazo, status, origem, criado_em, concluida_em'
+    )
+    .single();
+
+  if (error || !data) throw new Error(`pendencias: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: projetoId,
+    ator,
+    acao: 'ATUALIZOU_PENDENCIA',
+    entidade: 'pendencias',
+    entidade_id: pendenciaId,
+    depois: { status },
+  });
+
+  return data as Pendencia;
+}
+
+// Setores & Membros
+export async function createSetorReal(
+  payload: {
+    consultoria_id: string;
+    unidade_id: string;
+    nome: string;
+    responsavel_nome: string | null;
+    responsavel_contato: string | null;
+  },
+  ator: string,
+  projetoId: string | null = null
+): Promise<Setor> {
+  const client = requireSupabase();
+  const slug = payload.nome
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '');
+
+  const { data, error } = await client
+    .from('setores')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      unidade_id: payload.unidade_id,
+      nome: payload.nome.trim(),
+      slug: slug || `setor-${Date.now()}`,
+      responsavel_nome: payload.responsavel_nome?.trim() || null,
+      responsavel_contato: payload.responsavel_contato?.trim() || null,
+    })
+    .select('id, consultoria_id, unidade_id, nome, slug, responsavel_nome, responsavel_contato')
+    .single();
+
+  if (error || !data) throw new Error(`setores: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: projetoId,
+    ator,
+    acao: 'CRIOU_SETOR',
+    entidade: 'setores',
+    entidade_id: data.id,
+    depois: { nome: data.nome, responsavel_nome: data.responsavel_nome },
+  }).catch(() => null);
+
+  return data as Setor;
+}
+
+export async function updateSetorResponsavelReal(
+  setorId: string,
+  consultoriaId: string,
+  responsavelNome: string,
+  responsavelContato: string,
+  ator: string,
+  projetoId: string | null = null
+): Promise<Setor> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('setores')
+    .update({
+      responsavel_nome: responsavelNome.trim() || null,
+      responsavel_contato: responsavelContato.trim() || null,
+    })
+    .eq('id', setorId)
+    .select('id, consultoria_id, unidade_id, nome, slug, responsavel_nome, responsavel_contato')
+    .single();
+
+  if (error || !data) throw new Error(`setores: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: projetoId,
+    ator,
+    acao: 'ATUALIZOU_RESPONSAVEL_SETOR',
+    entidade: 'setores',
+    entidade_id: setorId,
+    depois: { responsavel_nome: responsavelNome },
+  }).catch(() => null);
+
+  return data as Setor;
+}
+
+export async function createMembroReal(
+  payload: {
+    consultoria_id: string;
+    nome: string;
+    papel: string;
+    unidade_id: string | null;
+    setor_id: string | null;
+    user_id?: string | null;
+  },
+  ator: string,
+  projetoId: string | null = null
+): Promise<Membro> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('membros')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      user_id: payload.user_id || null,
+      nome: payload.nome.trim(),
+      papel: payload.papel,
+      unidade_id: payload.unidade_id,
+      setor_id: payload.setor_id,
+      ativo: true,
+    })
+    .select('id, consultoria_id, user_id, nome, papel, unidade_id, setor_id, ativo, criado_em')
+    .single();
+
+  if (error || !data) throw new Error(`membros: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: projetoId,
+    ator,
+    acao: 'ADICIONOU_MEMBRO',
+    entidade: 'membros',
+    entidade_id: data.id,
+    depois: { nome: data.nome, papel: data.papel },
+  }).catch(() => null);
+
+  return data as Membro;
+}
+
+// Links de Acesso (Magic Links)
+export async function createLinkAcessoReal(
+  payload: {
+    consultoria_id: string;
+    projeto_id: string;
+    setor_id: string | null;
+    destinatario: string;
+    expira_em: string;
+  },
+  ator: string
+): Promise<{ link: LinkAcesso; rawToken: string }> {
+  const client = requireSupabase();
+  const rawToken = `eq-${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+  const tokenHash = await sha256Hex(rawToken);
+
+  const { data, error } = await client
+    .from('links_acesso')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      projeto_id: payload.projeto_id,
+      setor_id: payload.setor_id,
+      token_hash: tokenHash,
+      destinatario: payload.destinatario.trim(),
+      expira_em: payload.expira_em,
+      revogado: false,
+    })
+    .select(
+      'id, consultoria_id, projeto_id, setor_id, token_hash, destinatario, expira_em, revogado, ultimo_uso, criado_em'
+    )
+    .single();
+
+  if (error || !data) throw new Error(`links_acesso: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: payload.projeto_id,
+    ator,
+    acao: 'CRIOU_LINK_ACESSO',
+    entidade: 'links_acesso',
+    entidade_id: data.id,
+    depois: { destinatario: data.destinatario, expira_em: data.expira_em },
+  });
+
+  return { link: data as LinkAcesso, rawToken };
+}
+
+export async function revogarLinkAcessoReal(
+  linkId: string,
+  consultoriaId: string,
+  projetoId: string,
+  ator: string
+): Promise<LinkAcesso> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('links_acesso')
+    .update({ revogado: true })
+    .eq('id', linkId)
+    .select(
+      'id, consultoria_id, projeto_id, setor_id, token_hash, destinatario, expira_em, revogado, ultimo_uso, criado_em'
+    )
+    .single();
+
+  if (error || !data) throw new Error(`links_acesso: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: projetoId,
+    ator,
+    acao: 'REVOGOU_LINK_ACESSO',
+    entidade: 'links_acesso',
+    entidade_id: linkId,
+    antes: { revogado: false },
+    depois: { revogado: true },
+  });
+
+  return data as LinkAcesso;
+}
+
+export async function resolveMagicLinkReal(rawToken: string): Promise<{
+  link: LinkAcesso;
+  projeto: Projeto;
+  unidade: Unidade;
+  setor: Setor | null;
+  requisitos: Requisito[];
+  evidencias: Evidencia[];
+  pendencias: Pendencia[];
+}> {
+  const client = requireSupabase();
+  const hash = await sha256Hex(rawToken.trim());
+
+  const { data: links, error: linkErr } = await client
+    .from('links_acesso')
+    .select(
+      'id, consultoria_id, projeto_id, setor_id, token_hash, destinatario, expira_em, revogado, ultimo_uso, criado_em'
+    )
+    .or(`token_hash.eq.${hash},token_hash.eq.${rawToken.trim()}`)
+    .limit(1);
+
+  if (linkErr) throw new Error(`links_acesso: ${formatSupabaseError(linkErr)}`);
+  const link = links?.[0] as LinkAcesso | undefined;
+  if (!link) throw new Error('Link de acesso não encontrado ou inválido.');
+  if (link.revogado) throw new Error('Este link de acesso foi revogado pelo gestor.');
+  if (new Date(link.expira_em) < new Date()) {
+    throw new Error('Este link de acesso expirou.');
+  }
+
+  await client
+    .from('links_acesso')
+    .update({ ultimo_uso: new Date().toISOString() })
+    .eq('id', link.id);
+
+  const [projRes, setorRes, reqs, evRes, pendRes] = await Promise.all([
+    client
+      .from('projetos')
+      .select(
+        'id, consultoria_id, unidade_id, framework_id, titulo, nivel_alvo, data_alvo, status, criado_em'
+      )
+      .eq('id', link.projeto_id)
+      .single(),
+    link.setor_id
+      ? client
+          .from('setores')
+          .select('id, consultoria_id, unidade_id, nome, slug, responsavel_nome, responsavel_contato')
+          .eq('id', link.setor_id)
+          .single()
+      : Promise.resolve({ data: null, error: null }),
+    fetchAllProjetoRequisitos(link.projeto_id),
+    client
+      .from('evidencias')
+      .select(
+        'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, pendencia_id, storage_path, mime, sha256, enviado_por, enviado_em, contem_dado_pessoal, status, motivo_devolucao, revisado_por, revisado_em'
+      )
+      .eq('projeto_id', link.projeto_id)
+      .order('enviado_em', { ascending: false }),
+    client
+      .from('pendencias')
+      .select(
+        'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, titulo, responsavel_nome, responsavel_contato, prazo, status, origem, criado_em, concluida_em'
+      )
+      .eq('projeto_id', link.projeto_id),
+  ]);
+
+  if (projRes.error || !projRes.data) {
+    throw new Error(`projetos: ${formatSupabaseError(projRes.error)}`);
+  }
+
+  const { data: uniData, error: uniErr } = await client
+    .from('unidades')
+    .select('id, consultoria_id, cliente_id, nome, cidade_uf, criado_em')
+    .eq('id', projRes.data.unidade_id)
+    .single();
+  if (uniErr || !uniData) throw new Error(`unidades: ${formatSupabaseError(uniErr)}`);
+
+  return {
+    link,
+    projeto: projRes.data as Projeto,
+    unidade: uniData as Unidade,
+    setor: (setorRes.data as Setor) ?? null,
+    requisitos: link.setor_id ? reqs.filter((r) => r.setor_id === link.setor_id) : reqs,
+    evidencias: (evRes.data ?? []) as Evidencia[],
+    pendencias: (pendRes.data ?? []) as Pendencia[],
+  };
+}
+
+// Evidencias + Storage Upload
+export async function uploadEvidenciaReal(payload: {
+  consultoria_id: string;
+  projeto_id: string;
+  unidade_id: string;
+  setor_id: string | null;
+  requisito_id: string;
+  pendencia_id?: string | null;
+  file: File;
+  enviado_por: string;
+  contem_dado_pessoal: boolean;
+}): Promise<Evidencia> {
+  const client = requireSupabase();
+
+  const arrayBuffer = await payload.file.arrayBuffer();
+  const sha256 = await sha256Hex(arrayBuffer);
+  const safeName = payload.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const storagePath = `${payload.consultoria_id}/${payload.projeto_id}/${payload.requisito_id}/${Date.now()}_${safeName}`;
+
+  const { error: uploadErr } = await client.storage
+    .from('evidencias')
+    .upload(storagePath, payload.file, {
+      contentType: payload.file.type || 'application/octet-stream',
+      upsert: false,
     });
-    if (error) {
-      await supabase.from('audit_logs').insert({
-        projeto_id: entry.projeto_id,
-        usuario_nome: entry.usuario_nome,
-        acao: entry.acao,
-        entidade: entry.entidade,
-        detalhes: entry.detalhes,
-        canal: entry.canal,
-      });
-    }
-  } catch {
-    // non-blocking remote audit fallback
+
+  if (uploadErr) {
+    throw new Error(
+      `Storage (bucket "evidencias"): ${formatSupabaseError(uploadErr)}`
+    );
   }
+
+  const { data, error } = await client
+    .from('evidencias')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      projeto_id: payload.projeto_id,
+      unidade_id: payload.unidade_id,
+      setor_id: payload.setor_id,
+      requisito_id: payload.requisito_id,
+      pendencia_id: payload.pendencia_id ?? null,
+      storage_path: storagePath,
+      mime: payload.file.type || null,
+      sha256,
+      enviado_por: payload.enviado_por,
+      contem_dado_pessoal: payload.contem_dado_pessoal,
+      status: 'pendente',
+    })
+    .select(
+      'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, pendencia_id, storage_path, mime, sha256, enviado_por, enviado_em, contem_dado_pessoal, status, motivo_devolucao, revisado_por, revisado_em'
+    )
+    .single();
+
+  if (error || !data) throw new Error(`evidencias: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: payload.projeto_id,
+    ator: payload.enviado_por,
+    acao: 'ENVIOU_EVIDENCIA',
+    entidade: 'evidencias',
+    entidade_id: data.id,
+    depois: { storage_path: storagePath, sha256, contem_dado_pessoal: payload.contem_dado_pessoal },
+  }).catch(() => null);
+
+  return data as Evidencia;
 }
 
-export async function persistRequisitoRemote(req: ProjetoRequisito): Promise<void> {
-  if (!supabase || !isSupabaseConfigured) return;
-  try {
-    await supabase
-      .from('projeto_requisitos')
-      .update({
-        situacao: req.situacao,
-        escopo: req.escopo,
-        area_id: req.area_id,
-        responsavel_id: req.responsavel_id,
-        justificativa_na: req.justificativa_na ?? null,
-        plano_5w2h: req.plano_5w2h ?? null,
-        updated_at: req.updated_at,
-      })
-      .eq('id', req.id);
-  } catch {
-    // non-blocking fallback
-  }
+export async function revisarEvidenciaReal(payload: {
+  evidencia_id: string;
+  consultoria_id: string;
+  projeto_id: string;
+  status: StatusEvidencia;
+  motivo_devolucao?: MotivoDevolucao | string | null;
+  revisado_por: string;
+}): Promise<Evidencia> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('evidencias')
+    .update({
+      status: payload.status,
+      motivo_devolucao: payload.motivo_devolucao ?? null,
+      revisado_por: payload.revisado_por,
+      revisado_em: new Date().toISOString(),
+    })
+    .eq('id', payload.evidencia_id)
+    .select(
+      'id, consultoria_id, projeto_id, unidade_id, setor_id, requisito_id, pendencia_id, storage_path, mime, sha256, enviado_por, enviado_em, contem_dado_pessoal, status, motivo_devolucao, revisado_por, revisado_em'
+    )
+    .single();
+
+  if (error || !data) throw new Error(`evidencias: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: payload.projeto_id,
+    ator: payload.revisado_por,
+    acao: payload.status === 'aprovada' ? 'APROVOU_EVIDENCIA' : payload.status === 'devolvida' ? 'DEVOLVEU_EVIDENCIA' : 'REVISOU_EVIDENCIA',
+    entidade: 'evidencias',
+    entidade_id: payload.evidencia_id,
+    depois: { status: payload.status, motivo_devolucao: payload.motivo_devolucao ?? null },
+  });
+
+  return data as Evidencia;
 }
 
-export async function persistEvidenciaRemote(ev: Evidencia, isNew: boolean): Promise<void> {
-  if (!supabase || !isSupabaseConfigured) return;
-  try {
-    if (isNew) {
-      await supabase.from('evidencias').insert({
-        id: ev.id,
-        projeto_id: ev.projeto_id,
-        projeto_requisito_id: ev.projeto_requisito_id,
-        area_id: ev.area_id,
-        titulo: ev.titulo,
-        observacao: ev.observacao,
-        arquivo_nome: ev.arquivo_nome,
-        arquivo_tipo: ev.arquivo_tipo,
-        arquivo_url: ev.arquivo_url,
-        contem_dado_pessoal: ev.contem_dado_pessoal,
-        lgpd_confirmado: ev.lgpd_confirmado,
-        etapa: ev.etapa,
-        enviado_por: ev.enviado_por,
-        enviado_canal: ev.enviado_canal,
-      });
-    } else {
-      await supabase
-        .from('evidencias')
-        .update({
-          etapa: ev.etapa,
-          conferido_por: ev.conferido_por ?? null,
-          aprovado_por: ev.aprovado_por ?? null,
-          motivo_devolucao: ev.motivo_devolucao ?? null,
-          comentario_revisao: ev.comentario_revisao ?? null,
-        })
-        .eq('id', ev.id);
+export async function getEvidenciaSignedUrl(storagePath: string): Promise<string | null> {
+  if (!supabase || !storagePath) return null;
+  const { data, error } = await supabase.storage
+    .from('evidencias')
+    .createSignedUrl(storagePath, 3600);
+  if (error || !data) return null;
+  return data.signedUrl;
+}
+
+// Frameworks & Multi-Consultoria CSV Import
+export async function updateFrameworkParametrosReal(
+  frameworkId: string,
+  consultoriaId: string,
+  parametros: FrameworkParametros,
+  ator: string,
+  projetoId: string | null = null
+): Promise<Framework> {
+  const client = requireSupabase();
+  const { data, error } = await client
+    .from('frameworks')
+    .update({ parametros })
+    .eq('id', frameworkId)
+    .select('id, consultoria_id, nome, versao, parametros, ativo, criado_em')
+    .single();
+
+  if (error || !data) throw new Error(`frameworks: ${formatSupabaseError(error)}`);
+
+  await recordAuditLog({
+    consultoria_id: consultoriaId,
+    projeto_id: projetoId,
+    ator,
+    acao: 'ATUALIZOU_PARAMETROS_FRAMEWORK',
+    entidade: 'frameworks',
+    entidade_id: frameworkId,
+    depois: parametros,
+  }).catch(() => null);
+
+  return data as Framework;
+}
+
+export interface CsvFrameworkRow {
+  codigo: string;
+  secao: string;
+  titulo_humano: string;
+  orientacao_evidencia: string;
+  tipo_evidencia: string;
+  nivel: number;
+  core: boolean;
+  por_setor: boolean;
+  setores_sugeridos: string[];
+  ordem: number;
+}
+
+export async function importFrameworkFromCsvReal(
+  payload: {
+    consultoria_id: string;
+    nome: string;
+    versao: string;
+    parametros: FrameworkParametros;
+    rows: CsvFrameworkRow[];
+  },
+  ator: string
+): Promise<{ framework: Framework; importedCount: number }> {
+  const client = requireSupabase();
+
+  const { data: fw, error: fwErr } = await client
+    .from('frameworks')
+    .insert({
+      consultoria_id: payload.consultoria_id,
+      nome: payload.nome.trim(),
+      versao: payload.versao.trim(),
+      parametros: payload.parametros,
+      ativo: true,
+    })
+    .select('id, consultoria_id, nome, versao, parametros, ativo, criado_em')
+    .single();
+
+  if (fwErr || !fw) throw new Error(`frameworks: ${formatSupabaseError(fwErr)}`);
+
+  const toInsert = payload.rows.map((r, idx) => ({
+    consultoria_id: payload.consultoria_id,
+    framework_id: fw.id,
+    codigo: r.codigo,
+    secao: r.secao,
+    titulo_humano: r.titulo_humano,
+    orientacao_evidencia: r.orientacao_evidencia || null,
+    tipo_evidencia: r.tipo_evidencia || null,
+    nivel: r.nivel,
+    core: r.core,
+    por_setor: r.por_setor,
+    setores_sugeridos: r.setores_sugeridos.length > 0 ? r.setores_sugeridos : null,
+    ordem: r.ordem || idx + 1,
+  }));
+
+  const chunkSize = 150;
+  for (let i = 0; i < toInsert.length; i += chunkSize) {
+    const chunk = toInsert.slice(i, i + chunkSize);
+    const { error: reqErr } = await client
+      .from('framework_requisitos')
+      .insert(chunk);
+    if (reqErr) {
+      throw new Error(
+        `framework_requisitos (lote ${Math.floor(i / chunkSize) + 1}): ${formatSupabaseError(reqErr)}`
+      );
     }
-  } catch {
-    // non-blocking fallback
   }
+
+  await recordAuditLog({
+    consultoria_id: payload.consultoria_id,
+    projeto_id: null,
+    ator,
+    acao: 'IMPORTOU_FRAMEWORK_CSV',
+    entidade: 'frameworks',
+    entidade_id: fw.id,
+    depois: { nome: fw.nome, versao: fw.versao, total_requisitos: toInsert.length },
+  }).catch(() => null);
+
+  return { framework: fw as Framework, importedCount: toInsert.length };
 }

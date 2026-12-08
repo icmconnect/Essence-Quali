@@ -276,8 +276,29 @@ export const SecaoRadarChart: React.FC<SecaoRadarChartProps> = ({ secoes, metaPc
   const cy = size / 2;
   const maxR = 82;
 
-  // 4 axes: Top (0), Right (90), Bottom (180), Left (270)
-  const angles = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
+  const safeSecoes =
+    secoes.length >= 3
+      ? secoes
+      : [
+          ...secoes,
+          ...Array.from({ length: Math.max(0, 3 - secoes.length) }).map((_, i) => ({
+            secao: `Dimensão ${i + 1}`,
+            codigo: `${i + 1}`,
+            nome: `Dimensão ${i + 1}`,
+            totalAtivos: 0,
+            atende: 0,
+            parcial: 0,
+            naoAtende: 0,
+            naoAvaliado: 0,
+            naoAplicavel: 0,
+            corePendentes: 0,
+            pctConforme: 0,
+          })),
+        ];
+
+  const angles = safeSecoes.map(
+    (_, idx) => -Math.PI / 2 + (idx / safeSecoes.length) * Math.PI * 2
+  );
 
   const polar = (angle: number, pct: number) => {
     const r = (Math.max(0, Math.min(100, pct)) / 100) * maxR;
@@ -295,13 +316,11 @@ export const SecaoRadarChart: React.FC<SecaoRadarChartProps> = ({ secoes, metaPc
       })
       .join(' ');
 
-  const actualValues = secoes.map((s) => s.pctConforme);
-  const metaValues = secoes.map(() => metaPct);
+  const actualValues = safeSecoes.map((s) => s.pctConforme);
+  const metaValues = safeSecoes.map(() => metaPct);
 
   const actualPoly = buildPolygon(actualValues);
   const metaPoly = buildPolygon(metaValues);
-
-  const shortLabels = ['1. Organizacional', '2. Paciente', '3. Diagnóstico', '4. Apoio'];
 
   return (
     <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 shadow-sm hover:shadow-md transition-shadow flex flex-col justify-between">
@@ -311,18 +330,18 @@ export const SecaoRadarChart: React.FC<SecaoRadarChartProps> = ({ secoes, metaPc
             Radar de Conformidade por Seção
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            Equilíbrio entre as 4 dimensões do Manual OPSS vs. Meta ({metaPct}%)
+            Equilíbrio entre dimensões do framework vs. Meta ({metaPct}%)
           </p>
         </div>
       </div>
 
       <div className="flex flex-col sm:flex-row items-center justify-center gap-6 my-auto">
         <svg viewBox={`0 0 ${size} ${size}`} className="w-[220px] h-[220px] shrink-0 overflow-visible">
-          {/* Concentric Octagon/Diamond Rings */}
+          {/* Concentric Rings */}
           {[25, 50, 75, 100].map((ring) => (
             <polygon
               key={ring}
-              points={buildPolygon([ring, ring, ring, ring])}
+              points={buildPolygon(safeSecoes.map(() => ring))}
               fill="none"
               stroke="#e2e8f0"
               strokeWidth={1}
@@ -367,13 +386,15 @@ export const SecaoRadarChart: React.FC<SecaoRadarChartProps> = ({ secoes, metaPc
           />
 
           {/* Interactive Vertex Nodes + Labels */}
-          {secoes.map((sec, idx) => {
+          {safeSecoes.map((sec, idx) => {
             const pt = polar(angles[idx], sec.pctConforme);
             const lbl = polar(angles[idx], 118);
             const active = hoveredIdx === idx;
+            const shortLabel =
+              sec.nome.length > 16 ? `${sec.codigo}. ${sec.nome.slice(0, 14)}…` : `${sec.codigo}. ${sec.nome}`;
             return (
               <g
-                key={sec.codigo}
+                key={`${sec.codigo}-${idx}`}
                 className="cursor-pointer"
                 onMouseEnter={() => setHoveredIdx(idx)}
                 onMouseLeave={() => setHoveredIdx(null)}
@@ -394,7 +415,7 @@ export const SecaoRadarChart: React.FC<SecaoRadarChartProps> = ({ secoes, metaPc
                     active ? 'fill-slate-900 font-semibold' : 'fill-slate-600 font-medium'
                   }`}
                 >
-                  {shortLabels[idx]}
+                  {shortLabel}
                 </text>
               </g>
             );
@@ -402,12 +423,12 @@ export const SecaoRadarChart: React.FC<SecaoRadarChartProps> = ({ secoes, metaPc
         </svg>
 
         {/* Legend & Live Section Breakdown */}
-        <div className="w-full sm:flex-1 space-y-2.5">
+        <div className="w-full sm:flex-1 space-y-2.5 max-h-[240px] overflow-y-auto">
           {secoes.map((sec, idx) => {
             const active = hoveredIdx === idx;
             return (
               <div
-                key={sec.codigo}
+                key={`${sec.secao}-${idx}`}
                 onMouseEnter={() => setHoveredIdx(idx)}
                 onMouseLeave={() => setHoveredIdx(null)}
                 className={`p-2.5 rounded-lg border transition-colors cursor-default flex items-center justify-between gap-2 text-xs ${
@@ -418,7 +439,7 @@ export const SecaoRadarChart: React.FC<SecaoRadarChartProps> = ({ secoes, metaPc
               >
                 <div className="min-w-0">
                   <div className="font-semibold text-slate-900 truncate">
-                    {sec.codigo}. {sec.nome}
+                    {sec.secao}
                   </div>
                   <div className="text-[11px] text-slate-500 tabular-nums">
                     {sec.atende}/{sec.totalAtivos} conformes · {sec.corePendentes} CORE pend.

@@ -2,186 +2,188 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ExternalLink,
   FileText,
   Lock,
+  Plus,
   ShieldAlert,
   Upload,
 } from 'lucide-react';
+import { getEvidenciaSignedUrl } from '../services/qualiService';
 import type {
-  Area,
-  EscopoRequisito,
   Evidencia,
-  Membro,
-  PlanoAcao5W2H,
-  ProjetoRequisito,
+  Pendencia,
+  Requisito,
+  Setor,
   SituacaoRequisito,
+  StatusPendencia,
 } from '../types/quali';
-import { formatDateTimeBR, getSituacaoMeta } from '../utils/onaMetrics';
+import { formatDateBR, formatDateTimeBR, getSituacaoMeta } from '../utils/onaMetrics';
 import { SlideOverDrawer } from './ui/ModalAndDrawer';
 
 interface RequisitoDrawerProps {
-  requisito: ProjetoRequisito | null;
-  areas: Area[];
-  membros: Membro[];
+  requisito: Requisito | null;
+  setores: Setor[];
+  pendencias: Pendencia[];
   evidencias: Evidencia[];
   onClose: () => void;
-  onUpdateRequisito: (updated: ProjetoRequisito, actionLabel: string) => void;
-  onUploadEvidencia: (payload: {
-    projeto_requisito_id: string;
-    area_id: string | null;
+  onSaveRequisito: (
+    reqId: string,
+    patch: {
+      situacao: SituacaoRequisito;
+      aplicavel: boolean;
+      justificativa_na: string | null;
+      setor_id: string | null;
+      observacao: string | null;
+    }
+  ) => Promise<void>;
+  onCreatePendencia: (payload: {
+    requisito_id: string;
+    setor_id: string | null;
     titulo: string;
-    observacao: string;
-    arquivo_nome: string;
-    arquivo_tipo: string;
-    arquivo_url: string;
+    responsavel_nome: string | null;
+    responsavel_contato: string | null;
+    prazo: string | null;
+  }) => Promise<void>;
+  onUpdatePendenciaStatus: (pendenciaId: string, status: StatusPendencia) => Promise<void>;
+  onUploadEvidencia: (payload: {
+    requisito_id: string;
+    setor_id: string | null;
+    file: File;
     contem_dado_pessoal: boolean;
-    lgpd_confirmado: boolean;
-    canal: 'Web' | 'Link Mágico';
-  }) => void;
+  }) => Promise<void>;
 }
 
 export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
   requisito,
-  areas,
-  membros,
+  setores,
+  pendencias,
   evidencias,
   onClose,
-  onUpdateRequisito,
+  onSaveRequisito,
+  onCreatePendencia,
+  onUpdatePendenciaStatus,
   onUploadEvidencia,
 }) => {
-  const [situacao, setSituacao] = useState<SituacaoRequisito>('pendente');
-  const [escopo, setEscopo] = useState<EscopoRequisito>('unidade');
-  const [areaId, setAreaId] = useState<string>('');
-  const [responsavelId, setResponsavelId] = useState<string>('');
+  const [situacao, setSituacao] = useState<SituacaoRequisito>('nao_avaliado');
+  const [aplicavel, setAplicavel] = useState(true);
   const [justificativaNA, setJustificativaNA] = useState('');
-  const [plano, setPlano] = useState<PlanoAcao5W2H>({
-    what: '',
-    why: '',
-    where: '',
-    when: '',
-    who: '',
-    how: '',
-    how_much: 'Sem custo adicional',
-    status: 'aberto',
-  });
+  const [setorId, setSetorId] = useState('');
+  const [observacao, setObservacao] = useState('');
+  const [savingReq, setSavingReq] = useState(false);
 
-  // Upload Evidence state
+  // 5W2H / Pendencia creation state
+  const [showPendForm, setShowPendForm] = useState(false);
+  const [pendTitulo, setPendTitulo] = useState('');
+  const [pendRespNome, setPendRespNome] = useState('');
+  const [pendRespContato, setPendRespContato] = useState('');
+  const [pendPrazo, setPendPrazo] = useState('');
+  const [savingPend, setSavingPend] = useState(false);
+
+  // Storage Evidence Upload state
   const [showUploadForm, setShowUploadForm] = useState(false);
-  const [evTitulo, setEvTitulo] = useState('');
-  const [evObs, setEvObs] = useState('');
-  const [evArquivoNome, setEvArquivoNome] = useState('');
-  const [evArquivoTipo, setEvArquivoTipo] = useState('application/pdf');
-  const [evArquivoUrl, setEvArquivoUrl] = useState('');
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [contemDadoPessoal, setContemDadoPessoal] = useState(false);
   const [lgpdConfirmado, setLgpdConfirmado] = useState(false);
+  const [uploadingEv, setUploadingEv] = useState(false);
 
   useEffect(() => {
     if (!requisito) return;
     setSituacao(requisito.situacao);
-    setEscopo(requisito.escopo);
-    setAreaId(requisito.area_id ?? '');
-    setResponsavelId(requisito.responsavel_id ?? '');
+    setAplicavel(requisito.aplicavel);
     setJustificativaNA(requisito.justificativa_na ?? '');
-    setPlano(
-      requisito.plano_5w2h ?? {
-        what: `Adequar evidência e rotina assistencial para o item ${requisito.codigo}`,
-        why: requisito.is_core
-          ? 'Requisito CORE obrigatório para certificação ONA'
-          : 'Adequação ao padrão OPSS 2026–2029',
-        where:
-          areas.find((a) => a.id === requisito.area_id)?.nome ??
-          'Unidade Operacional',
-        when: requisito.prazo ?? '2026-12-28',
-        who:
-          membros.find((m) => m.id === requisito.responsavel_id)?.nome ??
-          'Gestor da área',
-        how: requisito.orientacao_evidencia,
-        how_much: 'Sem custo adicional',
-        status: 'aberto',
-      }
-    );
+    setSetorId(requisito.setor_id ?? '');
+    setObservacao(requisito.observacao ?? '');
+    setShowPendForm(false);
+    setPendTitulo(`Adequar evidência e rotina para ${requisito.codigo}`);
+    const setorObj = setores.find((s) => s.id === requisito.setor_id);
+    setPendRespNome(setorObj?.responsavel_nome ?? '');
+    setPendRespContato(setorObj?.responsavel_contato ?? '');
+    setPendPrazo('');
     setShowUploadForm(false);
-    setEvTitulo('');
-    setEvObs('');
-    setEvArquivoNome('');
-    setEvArquivoUrl('');
+    setSelectedFile(null);
     setContemDadoPessoal(false);
     setLgpdConfirmado(false);
-  }, [requisito, areas, membros]);
+  }, [requisito, setores]);
 
   if (!requisito) return null;
 
-  const reqEvidencias = evidencias.filter(
-    (e) => e.projeto_requisito_id === requisito.id
-  );
-  const needs5W2H = situacao === 'parcial' || situacao === 'nao_atende';
-  const needsNAJust = situacao === 'nao_aplicavel';
+  const reqEvidencias = evidencias.filter((e) => e.requisito_id === requisito.id);
+  const reqPendencias = pendencias.filter((p) => p.requisito_id === requisito.id);
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setEvArquivoNome(file.name);
-    setEvArquivoTipo(file.type || 'application/octet-stream');
-    if (!evTitulo) {
-      setEvTitulo(file.name.replace(/\.[^.]+$/, ''));
+  const handleSave = async () => {
+    if (!aplicavel && !justificativaNA.trim()) return;
+    setSavingReq(true);
+    try {
+      await onSaveRequisito(requisito.id, {
+        situacao,
+        aplicavel,
+        justificativa_na: aplicavel ? null : justificativaNA.trim(),
+        setor_id: setorId || null,
+        observacao: observacao.trim() || null,
+      });
+      onClose();
+    } finally {
+      setSavingReq(false);
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setEvArquivoUrl(reader.result);
-      }
-    };
-    reader.readAsDataURL(file);
   };
 
-  const handleSaveRequisito = () => {
-    if (needsNAJust && !justificativaNA.trim()) return;
-    const updated: ProjetoRequisito = {
-      ...requisito,
-      situacao,
-      escopo,
-      area_id: areaId || null,
-      responsavel_id: responsavelId || null,
-      justificativa_na: needsNAJust ? justificativaNA.trim() : undefined,
-      plano_5w2h: needs5W2H ? plano : null,
-      updated_at: new Date().toISOString(),
-    };
-    onUpdateRequisito(updated, 'ATUALIZOU_REQUISITO');
-    onClose();
-  };
-
-  const handleSubmitEvidence = (e: React.FormEvent) => {
+  const handleAddPendencia = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!lgpdConfirmado || !evTitulo.trim()) return;
-    onUploadEvidencia({
-      projeto_requisito_id: requisito.id,
-      area_id: areaId || requisito.area_id,
-      titulo: evTitulo.trim(),
-      observacao: evObs.trim(),
-      arquivo_nome: evArquivoNome || `${requisito.codigo}_evidencia.pdf`,
-      arquivo_tipo: evArquivoTipo,
-      arquivo_url: evArquivoUrl,
-      contem_dado_pessoal: contemDadoPessoal,
-      lgpd_confirmado: lgpdConfirmado,
-      canal: 'Web',
-    });
-    setShowUploadForm(false);
-    setEvTitulo('');
-    setEvObs('');
-    setEvArquivoNome('');
-    setEvArquivoUrl('');
-    setLgpdConfirmado(false);
+    if (!pendTitulo.trim()) return;
+    setSavingPend(true);
+    try {
+      await onCreatePendencia({
+        requisito_id: requisito.id,
+        setor_id: setorId || requisito.setor_id,
+        titulo: pendTitulo.trim(),
+        responsavel_nome: pendRespNome.trim() || null,
+        responsavel_contato: pendRespContato.trim() || null,
+        prazo: pendPrazo || null,
+      });
+      setShowPendForm(false);
+      setPendTitulo('');
+    } finally {
+      setSavingPend(false);
+    }
   };
 
-  const sitMeta = getSituacaoMeta(situacao);
+  const handleSubmitEvidence = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedFile || !lgpdConfirmado) return;
+    setUploadingEv(true);
+    try {
+      await onUploadEvidencia({
+        requisito_id: requisito.id,
+        setor_id: setorId || requisito.setor_id,
+        file: selectedFile,
+        contem_dado_pessoal: contemDadoPessoal,
+      });
+      setShowUploadForm(false);
+      setSelectedFile(null);
+      setContemDadoPessoal(false);
+      setLgpdConfirmado(false);
+    } finally {
+      setUploadingEv(false);
+    }
+  };
+
+  const handleOpenSignedFile = async (storagePath: string) => {
+    const url = await getEvidenciaSignedUrl(storagePath);
+    if (url) {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const sitMeta = getSituacaoMeta(situacao, aplicavel);
 
   return (
     <SlideOverDrawer
       open={Boolean(requisito)}
       onClose={onClose}
       title={`${requisito.codigo} · ${requisito.titulo_humano}`}
-      subtitle={`Seção ${requisito.secao_codigo} (${requisito.secao_nome}) · Nível ${requisito.nivel}${
-        requisito.is_core ? ' · Requisito CORE' : ''
+      subtitle={`${requisito.secao} · Nível ${requisito.nivel}${
+        requisito.core ? ' · Requisito CORE' : ''
       }`}
       footer={
         <>
@@ -194,61 +196,62 @@ export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
           </button>
           <button
             type="button"
-            onClick={handleSaveRequisito}
-            disabled={needsNAJust && !justificativaNA.trim()}
+            onClick={handleSave}
+            disabled={savingReq || (!aplicavel && !justificativaNA.trim())}
             className="px-4 py-2 rounded-lg bg-[#c7a23a] hover:bg-[#b08d2b] text-[#182332] text-xs font-semibold disabled:opacity-50"
           >
-            Salvar Avaliação & Plano
+            {savingReq ? 'Salvando no Supabase...' : 'Salvar Avaliação'}
           </button>
         </>
       }
     >
       <div className="space-y-6">
-        {/* Normative context & Evidence Guidance */}
+        {/* Normative Context & Guidance */}
         <div className="space-y-3 pb-5 border-b border-slate-200">
           <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
             <span className="font-mono font-semibold text-slate-800">{requisito.codigo}</span>
             <span aria-hidden="true">·</span>
-            <span>{requisito.subsecao_nome}</span>
+            <span>{requisito.tipo_evidencia ?? 'Evidência documental/campo'}</span>
             <span aria-hidden="true">·</span>
             <span className={`font-semibold ${sitMeta.textClass}`}>{sitMeta.label}</span>
           </div>
-          {requisito.descricao_normativa && (
-            <p className="text-sm text-slate-700 leading-relaxed">
-              {requisito.descricao_normativa}
-            </p>
-          )}
-          <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200">
-            <div className="text-xs font-semibold text-slate-800 mb-1">
-              Orientação de Evidência (Padrão Essence)
+
+          {requisito.orientacao_evidencia && (
+            <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200">
+              <div className="text-xs font-semibold text-slate-800 mb-1">
+                Orientação de Evidência
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {requisito.orientacao_evidencia}
+              </p>
             </div>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              {requisito.orientacao_evidencia}
-            </p>
-          </div>
+          )}
         </div>
 
-        {/* Situation Selector */}
-        <div>
-          <div className="text-xs font-semibold text-slate-800 mb-2">
-            Situação do Requisito
+        {/* Situation & Applicability Selector */}
+        <div className="space-y-3">
+          <div className="text-xs font-semibold text-slate-800">
+            Avaliação de Conformidade (requisitos.situacao / aplicavel)
           </div>
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
             {(
               [
                 { id: 'atende', label: 'Atende' },
                 { id: 'parcial', label: 'Parcial' },
                 { id: 'nao_atende', label: 'Não Atende' },
-                { id: 'nao_aplicavel', label: 'N/A' },
+                { id: 'nao_avaliado', label: 'Não Avaliado' },
               ] as const
             ).map((opt) => {
-              const active = situacao === opt.id;
+              const active = aplicavel && situacao === opt.id;
               return (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setSituacao(opt.id)}
-                  className={`py-2.5 px-3 rounded-lg border text-xs font-semibold transition-colors ${
+                  onClick={() => {
+                    setAplicavel(true);
+                    setSituacao(opt.id);
+                  }}
+                  className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
                     active
                       ? 'bg-[#182332] border-[#182332] text-white'
                       : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -258,178 +261,203 @@ export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
                 </button>
               );
             })}
+            <button
+              type="button"
+              onClick={() => setAplicavel(false)}
+              className={`py-2 px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
+                !aplicavel
+                  ? 'bg-[#64748b] border-[#64748b] text-white'
+                  : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              N/A
+            </button>
           </div>
         </div>
 
-        {/* N/A Justification */}
-        {needsNAJust && (
+        {/* Mandatory Justification when N/A */}
+        {!aplicavel && (
           <div>
             <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-              Justificativa Obrigatória para Não Aplicável (N/A)
+              Justificativa Obrigatória para Não Aplicável (justificativa_na) *
             </label>
             <textarea
               rows={2}
               required
               value={justificativaNA}
               onChange={(e) => setJustificativaNA(e.target.value)}
-              placeholder="Descreva o motivo técnico ou perfil assistencial que torna este item não aplicável a esta unidade..."
+              placeholder="Descreva o motivo técnico que torna este requisito não aplicável..."
               className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#c7a23a]/40"
             />
           </div>
         )}
 
-        {/* Scope (Herdado da Rede vs Execução Local) + Area & Responsible */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        {/* Setor & Observação */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-              Escopo na Rede
+              Setor Responsável (setor_id)
             </label>
             <select
-              value={escopo}
-              onChange={(e) => setEscopo(e.target.value as EscopoRequisito)}
+              value={setorId}
+              onChange={(e) => setSetorId(e.target.value)}
               className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#c7a23a]/40"
             >
-              <option value="unidade">Execução Local da Unidade</option>
-              <option value="rede">Herdado da Rede / Corporativo</option>
-            </select>
-          </div>
-          <div>
-            <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-              Área / Setor
-            </label>
-            <select
-              value={areaId}
-              onChange={(e) => setAreaId(e.target.value)}
-              className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#c7a23a]/40"
-            >
-              <option value="">Sem área vinculada</option>
-              {areas.map((a) => (
-                <option key={a.id} value={a.id}>
-                  {a.nome}
+              <option value="">Sem setor vinculado</option>
+              {setores.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.nome}
                 </option>
               ))}
             </select>
           </div>
           <div>
             <label className="block text-xs font-semibold text-slate-800 mb-1.5">
-              Responsável
+              Observação do Consultor
             </label>
-            <select
-              value={responsavelId}
-              onChange={(e) => setResponsavelId(e.target.value)}
+            <input
+              type="text"
+              value={observacao}
+              onChange={(e) => setObservacao(e.target.value)}
+              placeholder="Notas técnicas ou contexto da avaliação"
               className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#c7a23a]/40"
-            >
-              <option value="">A definir</option>
-              {membros.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.nome}
-                </option>
-              ))}
-            </select>
+            />
           </div>
         </div>
 
-        {/* Auto-Generated 5W2H Action Plan when Parcial or Não Atende */}
-        {needs5W2H && (
-          <div className="p-4 rounded-xl border border-[#f59e0b]/40 bg-[#f59e0b]/5 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#b45309]">
-                <AlertCircle className="w-4 h-4" />
-                Plano de Ação 5W2H (Gerado Automaticamente)
+        {/* Pendências / Plano de Ação 5W2H (tabela public.pendencias) */}
+        <div className="pt-4 border-t border-slate-200 space-y-3">
+          <div className="flex items-center justify-between">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 text-[#f59e0b]" />
+                Pendências / Ações 5W2H ({reqPendencias.length})
               </div>
-              <select
-                value={plano.status}
-                onChange={(e) =>
-                  setPlano((p) => ({
-                    ...p,
-                    status: e.target.value as PlanoAcao5W2H['status'],
-                  }))
-                }
-                className="px-2.5 py-1 text-xs bg-white border border-slate-200 rounded-md"
-              >
-                <option value="aberto">Aberto</option>
-                <option value="em_andamento">Em andamento</option>
-                <option value="concluido">Concluído</option>
-              </select>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
-              <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">O quê (What)</label>
-                <input
-                  type="text"
-                  value={plano.what}
-                  onChange={(e) => setPlano((p) => ({ ...p, what: e.target.value }))}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Por quê (Why)</label>
-                <input
-                  type="text"
-                  value={plano.why}
-                  onChange={(e) => setPlano((p) => ({ ...p, why: e.target.value }))}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Onde (Where)</label>
-                <input
-                  type="text"
-                  value={plano.where}
-                  onChange={(e) => setPlano((p) => ({ ...p, where: e.target.value }))}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Quem (Who)</label>
-                <input
-                  type="text"
-                  value={plano.who}
-                  onChange={(e) => setPlano((p) => ({ ...p, who: e.target.value }))}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Quando (When)</label>
-                <input
-                  type="date"
-                  value={plano.when}
-                  onChange={(e) => setPlano((p) => ({ ...p, when: e.target.value }))}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg font-mono"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Como (How)</label>
-                <input
-                  type="text"
-                  value={plano.how}
-                  onChange={(e) => setPlano((p) => ({ ...p, how: e.target.value }))}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">Quanto (How Much)</label>
-                <input
-                  type="text"
-                  value={plano.how_much}
-                  onChange={(e) => setPlano((p) => ({ ...p, how_much: e.target.value }))}
-                  className="w-full px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
-                />
+              <div className="text-[11px] text-slate-500">
+                Registradas na tabela public.pendencias com prazo e responsável
               </div>
             </div>
+            <button
+              type="button"
+              onClick={() => setShowPendForm((v) => !v)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700"
+            >
+              <Plus className="w-3.5 h-3.5 text-[#c7a23a]" />
+              Nova Pendência
+            </button>
           </div>
-        )}
 
-        {/* Evidências & LGPD Upload */}
+          {showPendForm && (
+            <form
+              onSubmit={handleAddPendencia}
+              className="p-4 rounded-xl border border-[#f59e0b]/40 bg-[#f59e0b]/5 space-y-3"
+            >
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  Ação Necessária (O quê / Título) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={pendTitulo}
+                  onChange={(e) => setPendTitulo(e.target.value)}
+                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Responsável
+                  </label>
+                  <input
+                    type="text"
+                    value={pendRespNome}
+                    onChange={(e) => setPendRespNome(e.target.value)}
+                    placeholder="Nome"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Contato / WhatsApp
+                  </label>
+                  <input
+                    type="text"
+                    value={pendRespContato}
+                    onChange={(e) => setPendRespContato(e.target.value)}
+                    placeholder="E-mail ou telefone"
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Prazo
+                  </label>
+                  <input
+                    type="date"
+                    value={pendPrazo}
+                    onChange={(e) => setPendPrazo(e.target.value)}
+                    className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-200 rounded-lg"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPendForm(false)}
+                  className="px-3 py-1.5 text-xs text-slate-600"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingPend || !pendTitulo.trim()}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#182332] text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {savingPend ? 'Gravando...' : 'Criar Pendência'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {reqPendencias.length > 0 && (
+            <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg bg-white">
+              {reqPendencias.map((p) => (
+                <div key={p.id} className="p-3 flex items-center justify-between gap-3 text-xs">
+                  <div className="min-w-0">
+                    <div className="font-semibold text-slate-900">{p.titulo}</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      {p.responsavel_nome ?? 'Sem responsável'} · Prazo:{' '}
+                      <span className="font-mono">{formatDateBR(p.prazo)}</span>
+                    </div>
+                  </div>
+                  <select
+                    value={p.status}
+                    onChange={(e) =>
+                      onUpdatePendenciaStatus(p.id, e.target.value as StatusPendencia)
+                    }
+                    className="px-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-md"
+                  >
+                    <option value="aberta">Aberta</option>
+                    <option value="em_andamento">Em andamento</option>
+                    <option value="concluida">Concluída</option>
+                    <option value="cancelada">Cancelada</option>
+                  </select>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Evidências & Supabase Storage Upload */}
         <div className="pt-4 border-t border-slate-200 space-y-4">
           <div className="flex items-center justify-between">
             <div>
               <div className="text-xs font-semibold text-slate-900">
-                Evidências Vinculadas ({reqEvidencias.length})
+                Evidências (Bucket &quot;evidencias&quot;) · {reqEvidencias.length}
               </div>
               <div className="text-[11px] text-slate-500">
-                Fluxo: Executor envia · Gestor confere · Consultor aprova
+                Upload real com hash SHA-256 e trava LGPD
               </div>
             </div>
             <button
@@ -450,46 +478,20 @@ export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
               <div className="p-3 rounded-lg bg-[#ef4444]/10 border border-[#ef4444]/25 flex items-start gap-2.5">
                 <ShieldAlert className="w-4 h-4 text-[#b91c1c] shrink-0 mt-0.5" />
                 <div className="text-xs text-[#991b1b] leading-snug">
-                  <strong>Aviso LGPD (Reabilitação):</strong> Proibido fotografar rosto de pacientes, crachás ou prontuários abertos.
+                  <strong>Aviso LGPD:</strong> Proibido fotografar rosto de pacientes, crachás ou prontuários abertos.
                 </div>
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Título da Evidência
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={evTitulo}
-                  onChange={(e) => setEvTitulo(e.target.value)}
-                  placeholder="Ex: Foto da etiqueta de calibração do equipamento"
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Arquivo (PDF, Foto ou Planilha)
+                  Arquivo (PDF, Foto ou Planilha) *
                 </label>
                 <input
                   type="file"
+                  required
                   accept="image/*,.pdf,.xlsx,.docx"
-                  onChange={handleFileChange}
+                  onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
                   className="w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-medium file:bg-[#182332] file:text-white hover:file:bg-[#223044]"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Observação Técnica
-                </label>
-                <input
-                  type="text"
-                  value={evObs}
-                  onChange={(e) => setEvObs(e.target.value)}
-                  placeholder="Contexto ou data de vigência"
-                  className="w-full px-3 py-2 text-xs bg-white border border-slate-200 rounded-lg"
                 />
               </div>
 
@@ -500,7 +502,9 @@ export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
                   onChange={(e) => setContemDadoPessoal(e.target.checked)}
                   className="mt-0.5 rounded border-slate-300"
                 />
-                <span>Contém dado pessoal (marque caso haja identificação de profissional/documento para revisão restrita)</span>
+                <span>
+                  Contém dado pessoal (marque caso haja assinatura/identificação funcional)
+                </span>
               </label>
 
               <label className="flex items-start gap-2 text-xs text-slate-900 font-medium cursor-pointer">
@@ -511,7 +515,9 @@ export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
                   onChange={(e) => setLgpdConfirmado(e.target.checked)}
                   className="mt-0.5 rounded border-slate-300"
                 />
-                <span>Confirmo que esta evidência não expõe rosto de pacientes, crachás ou prontuários.</span>
+                <span>
+                  Confirmo que esta evidência não expõe rosto de pacientes, crachás ou prontuários.
+                </span>
               </label>
 
               <div className="flex justify-end gap-2 pt-1">
@@ -524,10 +530,10 @@ export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={!lgpdConfirmado || !evTitulo.trim()}
+                  disabled={uploadingEv || !lgpdConfirmado || !selectedFile}
                   className="px-4 py-1.5 rounded-lg bg-[#c7a23a] hover:bg-[#b08d2b] text-[#182332] text-xs font-semibold disabled:opacity-50"
                 >
-                  Enviar para Conferência
+                  {uploadingEv ? 'Enviando ao Storage...' : 'Enviar Evidência'}
                 </button>
               </div>
             </form>
@@ -539,52 +545,58 @@ export const RequisitoDrawer: React.FC<RequisitoDrawerProps> = ({
             </div>
           ) : (
             <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg bg-white">
-              {reqEvidencias.map((ev) => (
-                <div key={ev.id} className="p-3.5 flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
-                      <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                      <span className="truncate">{ev.titulo}</span>
-                    </div>
-                    <div className="text-[11px] text-slate-500 mt-1 flex flex-wrap items-center gap-x-2">
-                      <span>{ev.enviado_por}</span>
-                      <span>·</span>
-                      <span>{ev.enviado_canal}</span>
-                      <span>·</span>
-                      <span className="font-mono">{formatDateTimeBR(ev.enviado_em)}</span>
-                      {ev.contem_dado_pessoal && (
-                        <>
-                          <span>·</span>
-                          <span className="text-[#b45309] inline-flex items-center gap-1">
-                            <Lock className="w-3 h-3" /> Dado Pessoal
-                          </span>
-                        </>
+              {reqEvidencias.map((ev) => {
+                const fileName = ev.storage_path.split('/').pop() ?? ev.storage_path;
+                return (
+                  <div key={ev.id} className="p-3.5 flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenSignedFile(ev.storage_path)}
+                        className="flex items-center gap-2 text-xs font-semibold text-slate-900 hover:text-[#9a7b22] text-left"
+                      >
+                        <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="truncate">{fileName}</span>
+                        <ExternalLink className="w-3 h-3 text-slate-400 shrink-0" />
+                      </button>
+                      <div className="text-[11px] text-slate-500 mt-1 flex flex-wrap items-center gap-x-2">
+                        <span>{ev.enviado_por ?? 'Equipe'}</span>
+                        <span>·</span>
+                        <span className="font-mono">{formatDateTimeBR(ev.enviado_em)}</span>
+                        {ev.contem_dado_pessoal && (
+                          <>
+                            <span>·</span>
+                            <span className="text-[#b45309] inline-flex items-center gap-1">
+                              <Lock className="w-3 h-3" /> Dado Pessoal
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      {ev.motivo_devolucao && (
+                        <div className="mt-1.5 text-[11px] text-[#b91c1c]">
+                          Devolvida: {ev.motivo_devolucao}
+                        </div>
                       )}
                     </div>
-                    {ev.motivo_devolucao && (
-                      <div className="mt-1.5 text-[11px] text-[#b91c1c]">
-                        Devolvida: {ev.motivo_devolucao} — {ev.comentario_revisao}
-                      </div>
-                    )}
+                    <div className="text-[11px] font-semibold shrink-0">
+                      {ev.status === 'aprovada' && (
+                        <span className="text-[#047857] inline-flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" /> Aprovada
+                        </span>
+                      )}
+                      {ev.status === 'em_revisao' && (
+                        <span className="text-[#b45309]">Em Revisão</span>
+                      )}
+                      {ev.status === 'pendente' && (
+                        <span className="text-slate-600">Pendente</span>
+                      )}
+                      {ev.status === 'devolvida' && (
+                        <span className="text-[#b91c1c]">Devolvida</span>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-[11px] font-semibold shrink-0">
-                    {ev.etapa === 'aprovada' && (
-                      <span className="text-[#047857] inline-flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Aprovada
-                      </span>
-                    )}
-                    {ev.etapa === 'aguardando_consultor' && (
-                      <span className="text-[#b45309]">Aguardando Consultor</span>
-                    )}
-                    {ev.etapa === 'aguardando_gestor' && (
-                      <span className="text-slate-600">Aguardando Gestor</span>
-                    )}
-                    {ev.etapa === 'devolvida' && (
-                      <span className="text-[#b91c1c]">Devolvida</span>
-                    )}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
