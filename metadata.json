@@ -1,0 +1,6 @@
+{
+  "name": "Essence Quali",
+  "description": "Plataforma Enterprise de Gestão da Qualidade Hospitalar e Acreditação ONA OPSS 2026–2029 · Essence Saúde Corporativa.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
